@@ -54,7 +54,8 @@ func (s *Server) StartAutoCleanup() {
 }
 
 func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
-	if m365CloudClient == nil {
+	clients := s.allAccountCloudClients()
+	if len(clients) == 0 {
 		return
 	}
 	now := time.Now()
@@ -64,67 +65,71 @@ func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
 		id       string
 		createMs int64
 	}
-	deleted := 0
-	for round := 0; round < 100; round++ {
-		chats, err := m365CloudClient.ListConversations()
-		if err != nil {
-			log.Printf("[auto-cleanup] list failed: %v", err)
-			return
-		}
-		if len(chats) == 0 {
-			break
-		}
+	totalDeleted := 0
+	for acctID, cc := range clients {
+		deleted := 0
+		for round := 0; round < 100; round++ {
+			chats, err := cc.ListConversations()
+			if err != nil {
+				log.Printf("[auto-cleanup] account=%s list failed: %v", acctID, err)
+				break
+			}
+			if len(chats) == 0 {
+				break
+			}
 
-		nowMs := now.UnixMilli()
-		var stale, rest []cand
-		for _, chat := range chats {
-			convID, _ := chat["conversationId"].(string)
-			if convID == "" {
-				continue
+			nowMs := now.UnixMilli()
+			var stale, rest []cand
+			for _, chat := range chats {
+				convID, _ := chat["conversationId"].(string)
+				if convID == "" {
+					continue
+				}
+				if active[convID] {
+					continue
+				}
+				createMs, ok := chat["createTimeUtc"].(float64)
+				if !ok {
+					// 时间戳缺失或类型不符时不视为旧会话，避免误删刚创建的云端对话。
+					continue
+				}
+				createInt := int64(createMs)
+				if nowMs-createInt > maxAge.Milliseconds() {
+					stale = append(stale, cand{convID, createInt})
+				} else {
+					rest = append(rest, cand{convID, createInt})
+				}
 			}
-			if active[convID] {
-				continue
-			}
-			createMs, ok := chat["createTimeUtc"].(float64)
-			if !ok {
-				// 时间戳缺失或类型不符时不视为旧会话，避免误删刚创建的云端对话。
-				continue
-			}
-			createInt := int64(createMs)
-			if nowMs-createInt > maxAge.Milliseconds() {
-				stale = append(stale, cand{convID, createInt})
-			} else {
-				rest = append(rest, cand{convID, createInt})
-			}
-		}
 
-		anyDeleted := false
-		for _, c := range stale {
-			if err := m365CloudClient.DeleteConversation(c.id); err != nil {
-				log.Printf("[auto-cleanup] delete %s failed: %v", c.id, err)
-				continue
+			anyDeleted := false
+			for _, c := range stale {
+				if err := cc.DeleteConversation(c.id); err != nil {
+					log.Printf("[auto-cleanup] account=%s delete %s failed: %v", acctID, c.id, err)
+					continue
+				}
+				s.dropConversation(c.id)
+				deleted++
+				anyDeleted = true
 			}
-			s.dropConversation(c.id)
-			deleted++
-			anyDeleted = true
-		}
-		sort.Slice(rest, func(i, j int) bool { return rest[i].createMs < rest[j].createMs })
-		for i := keepN; i < len(rest); i++ {
-			c := rest[i]
-			if err := m365CloudClient.DeleteConversation(c.id); err != nil {
-				log.Printf("[auto-cleanup] delete %s failed: %v", c.id, err)
-				continue
+			sort.Slice(rest, func(i, j int) bool { return rest[i].createMs < rest[j].createMs })
+			for i := keepN; i < len(rest); i++ {
+				c := rest[i]
+				if err := cc.DeleteConversation(c.id); err != nil {
+					log.Printf("[auto-cleanup] account=%s delete %s failed: %v", acctID, c.id, err)
+					continue
+				}
+				s.dropConversation(c.id)
+				deleted++
+				anyDeleted = true
 			}
-			s.dropConversation(c.id)
-			deleted++
-			anyDeleted = true
+			if !anyDeleted {
+				break
+			}
 		}
-		if !anyDeleted {
-			break
-		}
+		totalDeleted += deleted
 	}
-	if deleted > 0 {
-		log.Printf("[auto-cleanup] removed %d idle conversations", deleted)
+	if totalDeleted > 0 {
+		log.Printf("[auto-cleanup] removed %d idle conversations across %d accounts", totalDeleted, len(clients))
 	}
 }
 
@@ -156,6 +161,19 @@ func (s *Server) activeConversationSet(window time.Duration) map[string]bool {
 // dropConversation 删除云端对话后联动清理本地索引与防串号绑定，
 // 防止后续请求复用已死的对话造成串号或幽灵会话。
 func (s *Server) dropConversation(convID string) {
-	s.conversationManager.Delete(convID)
-	s.sessionResolver.UnbindByConversation(convID)
+	if s.conversationManager != nil {
+		s.conversationManager.Delete(convID)
+	}
+	if s.sessionResolver != nil {
+		s.sessionResolver.UnbindByConversation(convID)
+	}
+	if s.sessions != nil {
+		s.sessions.deleteByConversationID(convID)
+	}
+	if s.userSessions != nil {
+		s.userSessions.DeleteByConversationID(convID)
+	}
+	if s.contextAffinity != nil {
+		s.contextAffinity.ForgetConversation(convID)
+	}
 }

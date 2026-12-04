@@ -85,6 +85,7 @@ type runtimeSettings struct {
 	EnableDesignerImageGen4o          bool           `json:"enableDesignerImageGen4o"`
 	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
 	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
+	DisableImplicitSessionReuse       bool           `json:"disableImplicitSessionReuse"`
 	AutoStart                         bool           `json:"autoStart"`
 }
 
@@ -125,6 +126,7 @@ func defaultRuntimeSettings() runtimeSettings {
 		EnableDesignerImageGen4o:          os.Getenv("M365_ENABLE_DESIGNER_IMAGE_GEN_4O") == "true",
 		EnableCodeCanvas:                  os.Getenv("M365_ENABLE_CODE_CANVAS") == "true",
 		EnableSydneyReconnect:             os.Getenv("M365_ENABLE_SYDNEY_RECONNECT") == "true",
+		DisableImplicitSessionReuse:       os.Getenv("M365_DISABLE_IMPLICIT_SESSION_REUSE") == "true" || os.Getenv("M365_DISABLE_IMPLICIT_SESSION_REUSE") == "1",
 	}
 }
 func settingsPath() string {

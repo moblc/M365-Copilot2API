@@ -45,10 +45,11 @@ type sessionResolver struct {
 	mu          sync.Mutex
 	path        string
 	sessions    map[string]sessionBinding
-	byExplicit  map[string]string // explicitID -> sessionID
-	byUserField map[string]string // userField -> sessionID
+	byExplicit  map[string]string // explicitKey -> sessionID
+	byUserField map[string]string // userKey -> sessionID
 	byIPFinger  map[string]string // ipFingerprint -> sessionID
 	byContext   map[string]string // contextFingerprint -> sessionID
+	inFlight    map[string]string // conversationID -> leaseID (prevents concurrent cross-talk)
 	ttl         time.Duration
 	contextTTL  time.Duration
 	maxSessions int
@@ -93,6 +94,7 @@ func openSessionResolver() *sessionResolver {
 		byUserField: map[string]string{},
 		byIPFinger:  map[string]string{},
 		byContext:   map[string]string{},
+		inFlight:    map[string]string{},
 		ttl:         ttl,
 		contextTTL:  contextTTL,
 		maxSessions: defaultMaxSessions,
@@ -135,16 +137,16 @@ func (sr *sessionResolver) flush() error {
 func (sr *sessionResolver) reindexLocked(s sessionBinding) {
 	sr.sessions[s.SessionID] = s
 	if s.ExplicitID != "" {
-		sr.byExplicit[explicitKey(s.Tenant, s.ExplicitID)] = s.SessionID
+		sr.byExplicit[explicitUserKey(s.Tenant, s.UserField, s.ExplicitID)] = s.SessionID
 	}
 	if s.UserField != "" {
-		sr.byUserField[s.UserField] = s.SessionID
+		sr.byUserField[userKey(s.Tenant, s.UserField)] = s.SessionID
 	}
 	if s.IPFingerprint != "" {
-		sr.byIPFinger[s.IPFingerprint] = s.SessionID
+		sr.byIPFinger[s.Tenant+"\x00"+s.IPFingerprint] = s.SessionID
 	}
 	if s.ContextFinger != "" {
-		sr.byContext[s.ContextFinger] = s.SessionID
+		sr.byContext[s.Tenant+"\x00"+s.ContextFinger] = s.SessionID
 	}
 }
 
@@ -238,13 +240,29 @@ func contentBytes(c any) int {
 func (sr *sessionResolver) dropLocked(id string, s sessionBinding) {
 	delete(sr.sessions, id)
 	if s.ExplicitID != "" {
-		delete(sr.byExplicit, explicitKey(s.Tenant, s.ExplicitID))
+		if sr.byExplicit[explicitUserKey(s.Tenant, s.UserField, s.ExplicitID)] == id {
+			delete(sr.byExplicit, explicitUserKey(s.Tenant, s.UserField, s.ExplicitID))
+		}
+		if sr.byExplicit[explicitKey(s.Tenant, s.ExplicitID)] == id {
+			delete(sr.byExplicit, explicitKey(s.Tenant, s.ExplicitID))
+		}
 	}
-	if sr.byUserField[s.UserField] == id {
-		delete(sr.byUserField, s.UserField)
+	if s.UserField != "" {
+		if sr.byUserField[userKey(s.Tenant, s.UserField)] == id {
+			delete(sr.byUserField, userKey(s.Tenant, s.UserField))
+		}
+		if sr.byUserField[s.UserField] == id {
+			delete(sr.byUserField, s.UserField)
+		}
+	}
+	if sr.byIPFinger[s.Tenant+"\x00"+s.IPFingerprint] == id {
+		delete(sr.byIPFinger, s.Tenant+"\x00"+s.IPFingerprint)
 	}
 	if sr.byIPFinger[s.IPFingerprint] == id {
 		delete(sr.byIPFinger, s.IPFingerprint)
+	}
+	if sr.byContext[s.Tenant+"\x00"+s.ContextFinger] == id {
+		delete(sr.byContext, s.Tenant+"\x00"+s.ContextFinger)
 	}
 	if sr.byContext[s.ContextFinger] == id {
 		delete(sr.byContext, s.ContextFinger)
@@ -262,10 +280,131 @@ type ResolveResult struct {
 	HistoryLen int
 }
 
+// explicitSessionHeader extracts a caller-provided session/conversation header
+// across M365-Copilot2API, OpenAI Codex CLI, and common SDK conventions.
+func explicitSessionHeader(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, h := range []string{
+		"X-M365-Session-Id",
+		"X-Session-Id",
+		"Session-Id",
+		"Session_id",
+		"X-Conversation-Id",
+		"Conversation-Id",
+		"Openai-Conversation-Id",
+	} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// extractClaudeSessionID recognizes Claude Code's per-session user_id marker
+// (e.g. "user_<hex>_account_<uuid>_session_<session_uuid>") so multi-turn
+// Claude Code sessions still bind to their own conversation/account even when
+// implicit prefix reuse is disabled for anonymous NewAPI traffic.
+func extractClaudeSessionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	idx := strings.LastIndex(strings.ToLower(s), "_session_")
+	if idx < 0 {
+		return ""
+	}
+	tok := strings.TrimSpace(s[idx+len("_session_"):])
+	if len(tok) < 8 || strings.ContainsAny(tok, " \t\r\n") {
+		return ""
+	}
+	return tok
+}
+
+// explicitBodySessionAlias extracts explicit caller session keys carried in the
+// JSON request body (OpenAI/Codex prompt_cache_key, metadata.session_id, or
+// Claude Code's _session_<uuid> suffix in user / metadata.user_id).
+func explicitBodySessionAlias(body *oaiReq) string {
+	if body == nil {
+		return ""
+	}
+	if body.Metadata != nil {
+		if msid := strings.TrimSpace(body.Metadata.SessionID); msid != "" {
+			return "metasid:" + msid
+		}
+	}
+	if pck := strings.TrimSpace(body.PromptCacheKey); pck != "" {
+		return "pck:" + pck
+	}
+	if cs := extractClaudeSessionID(body.User); cs != "" {
+		return "claude:" + cs
+	}
+	if body.Metadata != nil {
+		if cs := extractClaudeSessionID(body.Metadata.UserID); cs != "" {
+			return "claude:" + cs
+		}
+	}
+	return ""
+}
+
+// effectiveExplicitID returns the caller's explicit session identifier, falling
+// back to body-level prompt_cache_key / Claude session markers and untrusted
+// conversation_id/session_id tags (prefixed so they cannot collide with headers).
+func effectiveExplicitID(r *http.Request, body *oaiReq) string {
+	if h := explicitSessionHeader(r); h != "" {
+		return h
+	}
+	if b := explicitBodySessionAlias(body); b != "" {
+		return b
+	}
+	if body == nil {
+		return ""
+	}
+	if cid := strings.TrimSpace(body.ConversationID); cid != "" {
+		return "cid:" + cid
+	}
+	if sid := strings.TrimSpace(body.SessionID); sid != "" {
+		return "sid:" + sid
+	}
+	return ""
+}
+
+func clientIPForSession(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			return host + "|" + xff
+		}
+		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+			return host + "|" + xrip
+		}
+		if cfip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfip != "" {
+			return host + "|" + cfip
+		}
+	}
+	return host
+}
+
 func clientIPFingerprint(r *http.Request) string {
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if r == nil {
+		return ""
+	}
+	host := clientIPForSession(r)
 	ua := r.Header.Get("User-Agent")
+	org := strings.TrimSpace(r.Header.Get("Openai-Organization"))
+	proj := strings.TrimSpace(r.Header.Get("Openai-Project"))
 	data := host + "|" + ua
+	if org != "" || proj != "" {
+		data += "|" + org + "|" + proj
+	}
 	h := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(h[:16])
 }
@@ -291,56 +430,173 @@ func contextFingerprint(messages []oaiMsg) string {
 func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
+	res, _ := sr.resolveLocked(r, body, false)
+	return res
+}
+
+// ResolveAndClaim atomically resolves a reusable upstream conversation and
+// acquires an exclusive in-flight lease on its ConversationID so no concurrent
+// request can interleave into the same M365 cloud conversation. Calling
+// release(false) unbinds the conversation immediately so a failed, cancelled,
+// or failed-over turn never leaves a cloud-mutated conversation mapped to a
+// stale local ContextHistory.
+func (sr *sessionResolver) ResolveAndClaim(r *http.Request, body *oaiReq) (ResolveResult, func(committed bool)) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.resolveLocked(r, body, true)
+}
+
+func (sr *sessionResolver) resolveLocked(r *http.Request, body *oaiReq, claim bool) (ResolveResult, func(committed bool)) {
+	noopRelease := func(bool) {}
+	if body == nil {
+		return ResolveResult{IsNew: true}, noopRelease
+	}
 	sr.evictLocked()
 
 	tenant := tenantFromRequest(r)
-	explicitID := r.Header.Get("X-M365-Session-Id")
+	user := body.User
+	headerExplicit := explicitSessionHeader(r)
 
-	// 瀹㈡埛绔樉寮忔寚瀹氱殑浼氳瘽 ID 鏄渶楂樹紭鍏堢殑缁帴璇箟锛氫笉鍙備笌浠讳綍韬唤鍒ゅ畾锛?
-	// 鐢辫皟鐢ㄦ柟涓诲姩鍐冲畾瑕佺户缁摢涓簯绔璇濄€?
-	if explicitID != "" {
-		if sessID, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
-			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant {
-				if contextPrefixLen(sess.ContextHistory, body.Messages) == 0 {
-					return ResolveResult{IsNew: true}
-				}
-				sess.LastUsedAt = time.Now().UTC()
-				sr.sessions[sessID] = sess
-				sr.persist.markDirty()
-				return ResolveResult{
-					SessionID:      sess.SessionID,
-					ConversationID: sess.ConversationID,
-					AccountID:      sess.AccountID,
-					MatchedBy:      "explicit",
-					IsNew:          false,
-					HistoryLen:     len(sess.ContextHistory),
-				}
-			}
-		}
-	}
-
-	// 鍐呭閿細鍗忚娑堟伅鍚嶅簭鍒椾弗鏍肩瓑浜庢煇涓凡璁板綍浼氳瘽鐨勫巻鍙叉椂鐩存帴澶嶇敤杩欎釜
-	// 浜戠瀵硅瘽锛屼絾鍙湪鍚屼竴 IP/UA 鎸囩汗涓嬶紝閬垮厤鐭秷鎭湪涓嶅悓鐢ㄦ埛闂翠簰绔?
-	// HistoryLen 杩斿洖璇ュ墠缂€闀垮害锛屼笂灞傛嵁姝ゅ彧鍙戦€?messages[HistoryLen:] 澧為噺銆?
-	ipFinger := clientIPFingerprint(r)
-	if bestID, n := sr.matchContextLocked(tenant, ipFinger, body.User, body.Messages); bestID != "" {
-		sess := sr.sessions[bestID]
+	claimBinding := func(sessID string, sess sessionBinding, matchedBy string, historyLen int) (ResolveResult, func(committed bool)) {
 		sess.LastUsedAt = time.Now().UTC()
-		sr.sessions[bestID] = sess
+		sr.sessions[sessID] = sess
 		sr.persist.markDirty()
-		return ResolveResult{
+		res := ResolveResult{
 			SessionID:      sess.SessionID,
 			ConversationID: sess.ConversationID,
 			AccountID:      sess.AccountID,
-			MatchedBy:      fmt.Sprintf("context_prefix_%d", n),
+			MatchedBy:      matchedBy,
 			IsNew:          false,
-			HistoryLen:     n,
+			HistoryLen:     historyLen,
 		}
+		if !claim || sess.ConversationID == "" {
+			return res, noopRelease
+		}
+		leaseID := uuid.NewString()
+		convID := sess.ConversationID
+		sr.inFlight[convID] = leaseID
+		var once sync.Once
+		release := func(committed bool) {
+			once.Do(func() {
+				sr.mu.Lock()
+				defer sr.mu.Unlock()
+				if sr.inFlight[convID] == leaseID {
+					delete(sr.inFlight, convID)
+				}
+				if !committed {
+					removed := 0
+					for sid, s := range sr.sessions {
+						if s.ConversationID == convID {
+							sr.dropLocked(sid, s)
+							removed++
+						}
+					}
+					if removed > 0 {
+						sr.persist.markDirty()
+					}
+				}
+			})
+		}
+		return res, release
 	}
 
-	// 寮辩害鏉熷厹搴曪細鍐呭涓嶆瀯鎴愪弗鏍煎墠缂€锛屼絾涓庢煇涓巻鍙查珮搴︾浉浼硷紙濡傚鎴风
-	// 鏈湴鎴柇浜嗗巻鍙诧級锛屼粛澶嶇敤璇ヤ細璇濄€傛鏃跺閲忚竟鐣屾湭鐭ワ紝涓婂眰鍙戦€佸叏閲忋€?
-	return ResolveResult{IsNew: true}
+	// 1. Caller-supplied explicit session identifier (header such as Session-Id /
+	// X-M365-Session-Id, or body-level prompt_cache_key / Claude _session_<uuid>):
+	// strictly isolated per (tenant, user) and verified against history prefix.
+	explicitCandidate := headerExplicit
+	if explicitCandidate == "" {
+		explicitCandidate = explicitBodySessionAlias(body)
+	}
+	if explicitCandidate != "" {
+		if sessID, ok := sr.byExplicit[explicitUserKey(tenant, user, explicitCandidate)]; ok {
+			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant && sess.UserField == user {
+				if sess.ConversationID != "" && sr.inFlight[sess.ConversationID] != "" {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				n := contextPrefixLen(sess.ContextHistory, body.Messages)
+				if n == 0 {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				return claimBinding(sessID, sess, "explicit", n)
+			}
+		}
+		// An explicit session key must never fall back to another session's
+		// content prefix; if this explicit ID is unknown or reset (/clear), start fresh.
+		return ResolveResult{IsNew: true}, noopRelease
+	}
+
+	// 2. Caller-supplied body.ConversationID or body.SessionID:
+	// NEVER trust raw caller strings across tenants/users. Only resume if this
+	// exact (tenant, user) owns a binding for that upstream ConversationID/SessionID
+	// (or a previously bound cid:/sid: alias) and history has not diverged.
+	if cid := strings.TrimSpace(body.ConversationID); cid != "" {
+		for sessID, sess := range sr.sessions {
+			if sess.Tenant != tenant || sess.UserField != user || sess.ConversationID != cid {
+				continue
+			}
+			if sr.inFlight[sess.ConversationID] != "" {
+				return ResolveResult{IsNew: true}, noopRelease
+			}
+			n := contextPrefixLen(sess.ContextHistory, body.Messages)
+			if len(sess.ContextHistory) > 0 && len(body.Messages) > 1 && n == 0 {
+				return ResolveResult{IsNew: true}, noopRelease
+			}
+			return claimBinding(sessID, sess, "owned_conversation", n)
+		}
+		alias := "cid:" + cid
+		if sessID, ok := sr.byExplicit[explicitUserKey(tenant, user, alias)]; ok {
+			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant && sess.UserField == user {
+				if sess.ConversationID != "" && sr.inFlight[sess.ConversationID] != "" {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				n := contextPrefixLen(sess.ContextHistory, body.Messages)
+				if n == 0 {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				return claimBinding(sessID, sess, "scoped_conversation_alias", n)
+			}
+		}
+		return ResolveResult{IsNew: true}, noopRelease
+	}
+	if sid := strings.TrimSpace(body.SessionID); sid != "" {
+		for sessID, sess := range sr.sessions {
+			if sess.Tenant != tenant || sess.UserField != user || sess.SessionID != sid {
+				continue
+			}
+			if sess.ConversationID != "" && sr.inFlight[sess.ConversationID] != "" {
+				return ResolveResult{IsNew: true}, noopRelease
+			}
+			n := contextPrefixLen(sess.ContextHistory, body.Messages)
+			if len(sess.ContextHistory) > 0 && len(body.Messages) > 1 && n == 0 {
+				return ResolveResult{IsNew: true}, noopRelease
+			}
+			return claimBinding(sessID, sess, "owned_session", n)
+		}
+		alias := "sid:" + sid
+		if sessID, ok := sr.byExplicit[explicitUserKey(tenant, user, alias)]; ok {
+			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant && sess.UserField == user {
+				if sess.ConversationID != "" && sr.inFlight[sess.ConversationID] != "" {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				n := contextPrefixLen(sess.ContextHistory, body.Messages)
+				if n == 0 {
+					return ResolveResult{IsNew: true}, noopRelease
+				}
+				return claimBinding(sessID, sess, "scoped_session_alias", n)
+			}
+		}
+		return ResolveResult{IsNew: true}, noopRelease
+	}
+
+	// 3. Content-prefix key: reuse only within the same (tenant, ipFinger, user)
+	// and never on an in-flight conversation.
+	ipFinger := clientIPFingerprint(r)
+	if bestID, n := sr.matchContextLocked(tenant, ipFinger, user, body.Messages); bestID != "" {
+		sess := sr.sessions[bestID]
+		return claimBinding(bestID, sess, fmt.Sprintf("context_prefix_%d", n), n)
+	}
+
+	return ResolveResult{IsNew: true}, noopRelease
 }
 
 func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, messages []oaiMsg) (string, int) {
@@ -413,6 +669,9 @@ func (sr *sessionResolver) matchContextLocked(tenant, ipFinger, user string, mes
 		if time.Since(sess.LastUsedAt) > sr.contextTTL {
 			continue
 		}
+		if sess.ConversationID != "" && sr.inFlight[sess.ConversationID] != "" {
+			continue
+		}
 		if sess.Tenant != tenant {
 			continue
 		}
@@ -445,7 +704,10 @@ func contextPrefixLen(hist, msgs []oaiMsg) int {
 	atoms := buildAtoms(msgs)
 	boundary := false
 	for _, a := range atoms {
-		if a.End == len(hist) {
+		// Allow matching either at a completed atom boundary OR at the exact
+		// handoff right after assistant(tool_calls) when the caller returns the
+		// corresponding role="tool" outputs on the next turn.
+		if a.End == len(hist) || (a.Kind == kindTool && a.Start+1 == len(hist)) {
 			boundary = true
 			break
 		}
@@ -501,45 +763,60 @@ func toolCallEqual(x, y map[string]any) bool {
 }
 
 func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, body *oaiReq, assistantText string, r *http.Request) {
+	sr.BindExplicit(sessionID, conversationID, accountID, "", body, assistantText, r)
+}
+
+func (sr *sessionResolver) BindExplicit(sessionID, conversationID, accountID, explicitOverride string, body *oaiReq, assistantText string, r *http.Request) {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	sr.evictLocked()
 
 	tenant := tenantFromRequest(r)
+	user := ""
+	var history []oaiMsg
+	if body != nil {
+		user = body.User
+		history = cloneMessages(body.Messages)
+	}
 	now := time.Now().UTC()
-	history := cloneMessages(body.Messages)
 	if strings.TrimSpace(assistantText) != "" {
 		history = append(history, oaiMsg{Role: "assistant", Content: assistantText})
 	}
-	explicitID := r.Header.Get("X-M365-Session-Id")
+	explicitID := strings.TrimSpace(explicitOverride)
+	if explicitID == "" {
+		explicitID = explicitSessionHeader(r)
+	}
 
-	// Locate an existing binding to update in place, scoped to this tenant:
-	// prefer the tenant-namespaced explicit id, then any binding this tenant
-	// already holds for the same cloud conversation. This keeps one record per
-	// conversation instead of growing sessions.json on every incremental turn,
-	// and never merges into another tenant's binding.
+	// Locate an existing binding to update in place, scoped to (tenant, user):
+	// prefer the tenant+user-namespaced explicit id, then any binding this
+	// (tenant, user) already holds for the same cloud conversation.
 	targetKey := ""
 	if explicitID != "" {
-		if k, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
-			if sess, ok := sr.sessions[k]; ok && sess.Tenant == tenant {
+		if k, ok := sr.byExplicit[explicitUserKey(tenant, user, explicitID)]; ok {
+			if sess, ok := sr.sessions[k]; ok && sess.Tenant == tenant && sess.UserField == user {
 				targetKey = k
 			}
 		}
 	}
 	if targetKey == "" && conversationID != "" {
 		for k, sess := range sr.sessions {
-			if sess.Tenant == tenant && sess.ConversationID == conversationID {
+			if sess.Tenant == tenant && sess.UserField == user && sess.ConversationID == conversationID {
 				targetKey = k
 				break
 			}
 		}
 	}
 	if targetKey != "" {
-		sess := sr.sessions[targetKey]
+		old := sr.sessions[targetKey]
+		sr.dropLocked(targetKey, old)
+		sess := old
+		if sessionID != "" {
+			sess.SessionID = targetKey
+		}
 		sess.ConversationID = conversationID
 		sess.AccountID = accountID
 		sess.LastUsedAt = now
-		sess.UserField = body.User
+		sess.UserField = user
 		sess.IPFingerprint = clientIPFingerprint(r)
 		sess.ContextFinger = contextFingerprint(history)
 		sess.ContextHistory = history
@@ -547,12 +824,14 @@ func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, bod
 		if explicitID != "" {
 			sess.ExplicitID = explicitID
 		}
-		sr.sessions[targetKey] = sess
 		sr.reindexLocked(sess)
 		sr.persist.markDirty()
 		return
 	}
 	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
+	if existing, collision := sr.sessions[sessionID]; collision && (existing.Tenant != tenant || existing.UserField != user) {
 		sessionID = uuid.NewString()
 	}
 	sess := sessionBinding{
@@ -562,7 +841,7 @@ func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, bod
 		CreatedAt:      now,
 		LastUsedAt:     now,
 		IPFingerprint:  clientIPFingerprint(r),
-		UserField:      body.User,
+		UserField:      user,
 		ContextFinger:  contextFingerprint(history),
 		ContextHistory: history,
 		Tenant:         tenant,
@@ -587,10 +866,26 @@ func (sr *sessionResolver) lookupForTenantLocked(tenant, id string) (sessionBind
 	if s, ok := sr.sessions[id]; ok && s.Tenant == tenant {
 		return s, true
 	}
+	if k, ok := sr.byExplicit[explicitUserKey(tenant, "", id)]; ok {
+		if s, ok := sr.sessions[k]; ok && s.Tenant == tenant {
+			return s, true
+		}
+	}
 	if k, ok := sr.byExplicit[explicitKey(tenant, id)]; ok {
 		if s, ok := sr.sessions[k]; ok && s.Tenant == tenant {
 			return s, true
 		}
+	}
+	var matched sessionBinding
+	matches := 0
+	for _, s := range sr.sessions {
+		if s.Tenant == tenant && s.ExplicitID == id {
+			matched = s
+			matches++
+		}
+	}
+	if matches == 1 {
+		return matched, true
 	}
 	return sessionBinding{}, false
 }
@@ -688,7 +983,11 @@ func cloneMessages(msgs []oaiMsg) []oaiMsg {
 	return out
 }
 
-func explicitKey(tenant, id string) string { return tenant + "\x00" + id }
+func explicitKey(tenant, id string) string { return explicitUserKey(tenant, "", id) }
+
+func explicitUserKey(tenant, user, id string) string {
+	return tenant + "\x00" + user + "\x00" + id
+}
 
 // tenantFromRequest derives a stable, non-reversible tenant identifier from the
 // caller's API key so per-caller session state is isolated. Returns "" when no

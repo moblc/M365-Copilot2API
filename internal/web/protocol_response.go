@@ -60,6 +60,9 @@ func writeAnthropicResult(w http.ResponseWriter, model string, stream bool, src 
 	}
 	if calls, ok := msg["tool_calls"].([]any); ok {
 		stop = "tool_use"
+		if intro, ok := msg["content"].(string); ok && strings.TrimSpace(intro) != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": intro})
+		}
 		for _, raw := range calls {
 			tc, _ := raw.(map[string]any)
 			fn, _ := tc["function"].(map[string]any)

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,9 +30,18 @@ type sessionStore struct {
 }
 
 func openSessionStore() *sessionStore {
-	path := os.Getenv("M365_SESSION_CACHE")
+	// Keep sessionStore on a distinct file from sessionResolver (M365_SESSION_CACHE):
+	// sessionResolver writes []sessionBinding while sessionStore writes map[string]conversation,
+	// so sharing M365_SESSION_CACHE (e.g. /data/sessions.json in Docker) clobbered both stores.
+	path := strings.TrimSpace(os.Getenv("M365_SESSION_KEY_CACHE"))
 	if path == "" {
-		path = filepath.Join(os.TempDir(), "m365-copilot2api-sessions.json")
+		if resolverPath := strings.TrimSpace(os.Getenv("M365_SESSION_CACHE")); resolverPath != "" {
+			path = filepath.Join(filepath.Dir(resolverPath), "session-keys.json")
+		} else if dataDir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dataDir != "" {
+			path = filepath.Join(dataDir, "session-keys.json")
+		} else {
+			path = filepath.Join(os.TempDir(), "m365-copilot2api-sessions.json")
+		}
 	}
 	s := &sessionStore{path: path, data: map[string]conversation{}}
 	s.persist = &persistStore{flush: s.flush}
@@ -103,6 +113,25 @@ func (s *sessionStore) delete(id string) bool {
 	delete(s.data, id)
 	s.persist.markDirty()
 	return true
+}
+
+func (s *sessionStore) deleteByConversationID(convID string) int {
+	if s == nil || convID == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for k, v := range s.data {
+		if v.ConversationID == convID {
+			delete(s.data, k)
+			removed++
+		}
+	}
+	if removed > 0 {
+		s.persist.markDirty()
+	}
+	return removed
 }
 
 type userSession struct {
@@ -198,6 +227,25 @@ func (s *userSessionStore) Delete(tenant, user string) {
 	defer s.mu.Unlock()
 	delete(s.data, userKey(tenant, user))
 	s.persist.markDirty()
+}
+
+func (s *userSessionStore) DeleteByConversationID(convID string) int {
+	if s == nil || convID == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for k, v := range s.data {
+		if v.ConversationID == convID {
+			delete(s.data, k)
+			removed++
+		}
+	}
+	if removed > 0 {
+		s.persist.markDirty()
+	}
+	return removed
 }
 
 // ActiveConversations returns conversation IDs whose owning user used the

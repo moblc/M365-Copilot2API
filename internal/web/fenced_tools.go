@@ -2,11 +2,12 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 )
 
-var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_-]+)\\s*\\n(.*?)\\n```")
+var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_.:/-]+)\\s*\\n(.*?)\\n```")
 
 // declaredShell returns the shell-ish or code-execution tool name the client
 // actually declared (Bash/bash/sh/shell/powershell/cmd/exec/code...), or "" if none.
@@ -97,22 +98,43 @@ func looksLikeCommandBody(body string) bool {
 // "write_file", "write", "read_file", "edit_file", or case variants like
 // "write" vs "Write") to the exact tool name declared by the client.
 func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool) {
+	name = strings.TrimSpace(name)
 	if allowed[name] {
 		return name, true
 	}
-	low := strings.ToLower(strings.TrimSpace(name))
+	low := strings.ToLower(name)
 	for declared := range allowed {
 		if strings.ToLower(declared) == low {
 			return declared, true
 		}
 	}
+	// Strip model-fabricated namespace prefixes (e.g. "functions.read_file",
+	// "default_api:read_file", "multi_tool_use.read_file") when the caller
+	// declared the bare tool name (or vice versa for MCP tools).
+	for _, prefix := range []string{"functions.", "multi_tool_use.", "default_api:", "default_api.", "tools.", "tool:"} {
+		if strings.HasPrefix(low, prefix) {
+			stripped := name[len(prefix):]
+			if allowed[stripped] {
+				return stripped, true
+			}
+			sLow := strings.ToLower(stripped)
+			for declared := range allowed {
+				if strings.ToLower(declared) == sLow {
+					return declared, true
+				}
+			}
+			low = sLow
+		}
+	}
 	aliasGroups := [][]string{
 		{"write", "write_file", "create_file", "write_to_file", "save_file", "file_write"},
 		{"read", "read_file", "view_file", "cat_file", "file_read"},
-		{"edit", "edit_file", "str_replace", "replace_in_file", "file_edit"},
+		{"edit", "edit_file", "str_replace", "replace_in_file", "file_edit", "str_replace_editor"},
 		{"glob", "find_files", "list_files", "list_dir"},
 		{"grep", "search_files", "ripgrep"},
 		{"skill", "load_skill", "use_skill"},
+		{"web_search", "search_web", "websearch"},
+		{"web_fetch", "fetch_url", "webfetch"},
 	}
 	for _, group := range aliasGroups {
 		inGroup := false
@@ -345,12 +367,12 @@ var bodyParamOrder = []string{
 // matchDeclaredPropKey resolves a header key written by the model (e.g. "path")
 // to the property name declared in the tool's schema (e.g. "file_path").
 func matchDeclaredPropKey(key string, props map[string]any, bodyParam string) (string, bool) {
-	if _, ok := props[key]; ok && key != bodyParam {
+	if _, ok := props[key]; ok {
 		return key, true
 	}
 	low := strings.ToLower(key)
 	for k := range props {
-		if k != bodyParam && strings.ToLower(k) == low {
+		if strings.ToLower(k) == low {
 			return k, true
 		}
 	}
@@ -423,8 +445,12 @@ func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string
 		out[mappedKey] = val
 	}
 	rest := strings.TrimRight(strings.Join(lines[i:], "\n"), "\r\n")
-	if bodyParam != "" && (len(out) > 0 || len(props) == 1) {
-		out[bodyParam] = rest
+	if bodyParam != "" {
+		if _, already := out[bodyParam]; !already && (len(out) > 0 || len(props) == 1) {
+			out[bodyParam] = rest
+		} else if already && rest != "" {
+			out[bodyParam] = fmt.Sprint(out[bodyParam]) + "\n" + rest
+		}
 	}
 	if len(out) == 0 {
 		return nil, false
@@ -528,6 +554,16 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			if toolType(name, tools) == "custom" && args != "" {
 				b, _ := json.Marshal(map[string]any{"input": args})
 				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: "custom", Name: name, Arguments: b})
+				continue
+			}
+			// Zero-argument tool invoked via an empty named fence (```get_time\n```).
+			if args == "" {
+				emptyArgs := map[string]any{}
+				if fn := toolFunction(name, tools); fn != nil {
+					normalizeToolArgsForSchema(emptyArgs, fn)
+				}
+				b, _ := json.Marshal(emptyArgs)
+				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
 			}
 			continue
 		}

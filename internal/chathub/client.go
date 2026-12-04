@@ -373,10 +373,10 @@ func (c *Client) ChatWithReasoning(ctx context.Context, acc Account, req Request
 // poolEligibleFor reports whether a request may consume a pre-warmed socket
 // from the connection pool. Only fresh requests without caller-supplied
 // conversation/session IDs qualify: a pooled socket is bound to the IDs in its
-// own URL, which the request then adopts. Memory-disabled requests need their
-// own URL flag and always dial.
+// own URL, which the request then adopts. Memory-disabled requests match only
+// sockets dialed with disableMemory=1 via poolVariantWithOptions.
 func poolEligibleFor(req Request) bool {
-	return req.ConversationID == "" && req.SessionID == "" && !req.DisableMemory
+	return req.ConversationID == "" && req.SessionID == ""
 }
 
 func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request, onDelta func(string) error, onEvent StreamHandler) (Result, error) {
@@ -406,14 +406,16 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	phase := PhaseInit
 	_ = phase
 	if poolEligible && c.Pool != nil {
-		if pc, ids, ok := c.Pool.Take(acc.OID, acc.TID, req.LicenseType, req.Scenario); ok {
+		if pc, ids, ok := c.Pool.TakeWithOptions(acc.OID, acc.TID, req.LicenseType, req.Scenario, req.DisableMemory); ok {
 			conn, reused = pc, true
 			req.SessionID, req.ConversationID, requestID = ids.SessionID, ids.ConversationID, ids.RequestID
 			firstTurn = true
+			disableMem := req.DisableMemory
+			lic, scen := req.LicenseType, req.Scenario
 			go func() {
 				warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				c.Pool.Warm(warmCtx, acc, req.LicenseType, req.Scenario)
+				c.Pool.WarmWithOptions(warmCtx, acc, lic, scen, disableMem)
 			}()
 		}
 	}
@@ -1037,10 +1039,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					Timestamps:                ts,
 				}
 				if c.Pool != nil && poolEligible {
+					disableMem := req.DisableMemory
+					lic, scen := req.LicenseType, req.Scenario
 					go func() {
 						warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
-						c.Pool.Warm(warmCtx, acc, req.LicenseType, req.Scenario)
+						c.Pool.WarmWithOptions(warmCtx, acc, lic, scen, disableMem)
 					}()
 				}
 				return result, nil
@@ -1405,7 +1409,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		)
 	}
 	optionsSets = append(optionsSets, "cwc_fileupload_odb")
-	if req.FeatureFlags.MemoryV2 {
+	if req.FeatureFlags.MemoryV2 && !req.DisableMemory {
 		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
 	}
 	optionsSets = append(optionsSets,

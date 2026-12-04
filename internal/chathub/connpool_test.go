@@ -37,8 +37,32 @@ func TestPoolTakeIsSingleUseAndCarriesItsIDs(t *testing.T) {
 	}
 }
 
-func TestMemoryDisabledRequestsAreNotPoolEligible(t *testing.T) {
-	if poolEligibleFor(Request{DisableMemory: true}) {
-		t.Fatal("memory-disabled request needs its own URL flag and must dial")
+func TestMemoryDisabledSocketIsolatedFromMemoryEnabledSocket(t *testing.T) {
+	p := &ConnPool{conns: map[string][]*pooledConn{}}
+	memOnIDs := PooledIDs{SessionID: "sess-mem-on", ConversationID: "conv-mem-on", RequestID: "req-mem-on"}
+	memOffIDs := PooledIDs{SessionID: "sess-mem-off", ConversationID: "conv-mem-off", RequestID: "req-mem-off"}
+	p.conns[p.key("oid", "tid")] = []*pooledConn{
+		{
+			created: time.Now(), handshook: true, ids: memOnIDs,
+			variant: poolVariantWithOptions("Starter", "OfficeWebIncludedCopilot", false),
+		},
+	}
+
+	// A memory-disabled request must never consume a socket dialed without disableMemory=1.
+	if _, _, ok := p.TakeWithOptions("oid", "tid", "Starter", "OfficeWebIncludedCopilot", true); ok {
+		t.Fatal("memory-disabled request consumed a memory-enabled socket")
+	}
+
+	// Once a disableMemory=1 socket is warmed, only memory-disabled requests can take it.
+	p.conns[p.key("oid", "tid")] = append(p.conns[p.key("oid", "tid")], &pooledConn{
+		created: time.Now(), handshook: true, ids: memOffIDs,
+		variant: poolVariantWithOptions("Starter", "OfficeWebIncludedCopilot", true),
+	})
+	_, got, ok := p.TakeWithOptions("oid", "tid", "Starter", "OfficeWebIncludedCopilot", true)
+	if !ok || got != memOffIDs {
+		t.Fatalf("expected disableMemory=1 socket %+v, got ok=%v ids=%+v", memOffIDs, ok, got)
+	}
+	if !poolEligibleFor(Request{DisableMemory: true}) {
+		t.Fatal("fresh memory-disabled request should be eligible for disableMemory=1 pool variant")
 	}
 }

@@ -12,6 +12,7 @@ const FLAGS: [string, string][] = [
   ["enableDesignerImageGen4o", "Designer Image 4o"],
   ["enableCodeCanvas", "Code Canvas"],
   ["enableSydneyReconnect", "Sydney Reconnect"],
+  ["disableImplicitSessionReuse", "Stateless Relay Mode (NewAPI)"],
 ];
 
 const NUM_FIELDS: { key: string; id: string; label: string }[] = [

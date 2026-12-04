@@ -3,11 +3,87 @@ package chathub
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
 var bodyParamCandidates = []string{
 	"content", "contents", "command", "cmd", "code", "body", "script", "text", "input", "patch", "query", "data",
+}
+
+func propSchemaAllowsHeaderScalar(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return true
+	}
+	if t, ok := m["type"].(string); ok {
+		return t == "" || t == "string" || t == "integer" || t == "number" || t == "boolean"
+	}
+	if arr, ok := m["type"].([]any); ok {
+		for _, item := range arr {
+			s, _ := item.(string)
+			if s == "array" || s == "object" {
+				return false
+			}
+		}
+		return true
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		if branches, ok := m[key].([]any); ok {
+			for _, br := range branches {
+				if bm, ok := br.(map[string]any); ok {
+					bt, _ := bm["type"].(string)
+					if bt == "array" || bt == "object" {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func propSchemaIsString(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return true
+	}
+	if t, ok := m["type"].(string); ok {
+		return t == "" || t == "string"
+	}
+	if arr, ok := m["type"].([]any); ok {
+		for _, item := range arr {
+			if s, _ := item.(string); s == "string" {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func jsonPlaceholderForProp(key string, raw any) string {
+	m, _ := raw.(map[string]any)
+	if m != nil {
+		if t, ok := m["type"].(string); ok {
+			switch t {
+			case "integer", "number", "boolean", "array", "object":
+				return fmt.Sprintf("<%s>", key)
+			}
+		}
+		if arr, ok := m["type"].([]any); ok {
+			hasString := false
+			for _, item := range arr {
+				if s, _ := item.(string); s == "string" {
+					hasString = true
+				}
+			}
+			if !hasString {
+				return fmt.Sprintf("<%s>", key)
+			}
+		}
+	}
+	return fmt.Sprintf("%q", "<"+key+">")
 }
 
 func deriveToolTemplate(name, desc string, rawParams json.RawMessage) string {
@@ -23,20 +99,52 @@ func deriveToolTemplate(name, desc string, rawParams json.RawMessage) string {
 	if len(props) == 0 {
 		return fmt.Sprintf("%s\n```%s\n{}\n```", header, name)
 	}
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var bodyParam string
 	for _, cand := range bodyParamCandidates {
-		if _, ok := props[cand]; ok {
+		if p, ok := props[cand]; ok && propSchemaIsString(p) {
 			bodyParam = cand
 			break
 		}
 	}
-	if bodyParam == "" && len(props) == 1 {
-		for k := range props {
-			bodyParam = k
+	if bodyParam == "" && len(props) == 1 && propSchemaIsString(props[keys[0]]) {
+		bodyParam = keys[0]
+	}
+
+	// Use JSON template when any parameter is structured (array/object), when
+	// there is no body parameter, or when multi-line edit pairs (old_string +
+	// new_string) are present (header lines cannot carry multi-line replacements).
+	_, hasOldStr := props["old_string"]
+	_, hasNewStr := props["new_string"]
+	_, hasOldShort := props["old_str"]
+	_, hasNewShort := props["new_str"]
+	useHeaderBody := bodyParam != "" && !(hasOldStr && hasNewStr) && !(hasOldShort && hasNewShort)
+	if useHeaderBody {
+		for k, v := range props {
+			if k == bodyParam {
+				continue
+			}
+			if !propSchemaAllowsHeaderScalar(v) {
+				useHeaderBody = false
+				break
+			}
 		}
 	}
+	if !useHeaderBody {
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%q: %s", k, jsonPlaceholderForProp(k, props[k])))
+		}
+		return fmt.Sprintf("%s\n```%s\n{%s}\n```", header, name, strings.Join(parts, ", "))
+	}
+
 	var lines []string
-	for k := range props {
+	for _, k := range keys {
 		if k == bodyParam {
 			continue
 		}

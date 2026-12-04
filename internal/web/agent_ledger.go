@@ -93,18 +93,26 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 	}
 	l := agentLedger{}
 	seenCall := map[string]int{}
+	var lastCallSig string
+	consecutiveSameCall := 0
 	var consecutiveFailureSignature string
 	consecutiveFailures := 0
 	for _, id := range order {
 		e := calls[id]
 		l.ToolRounds++
-		sig := e.Name + "\x00" + e.Arguments
+		sig := e.Name + "\x00" + canonicalToolArguments(e.Arguments)
 		seenCall[sig]++
+		if sig == lastCallSig {
+			consecutiveSameCall++
+		} else {
+			lastCallSig = sig
+			consecutiveSameCall = 1
+		}
 		if seenCall[sig] >= 3 {
 			l.RepeatedCall = true
 			l.RepetitionSignature = sig
 		}
-		if seenCall[sig] >= 5 {
+		if consecutiveSameCall >= 5 {
 			l.StuckLoop = true
 		}
 		if e.Result == "" {

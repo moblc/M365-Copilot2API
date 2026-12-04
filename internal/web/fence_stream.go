@@ -77,23 +77,7 @@ func fenceStream(pending, fragment string, tail int, hold func(fence string) boo
 		end := 0
 		switch marker {
 		case "```":
-			searchFrom := 3
-			if newline := strings.IndexByte(remaining[3:], '\n'); newline >= 0 {
-				bodyStart := 3 + newline + 1
-				body := remaining[bodyStart:]
-				if strings.HasPrefix(strings.TrimSpace(body), "{") {
-					decoder := json.NewDecoder(strings.NewReader(body))
-					var value json.RawMessage
-					if err := decoder.Decode(&value); err == nil {
-						searchFrom = bodyStart + int(decoder.InputOffset())
-					} else if _, invalid := err.(*json.SyntaxError); !invalid {
-						return output.String(), remaining
-					}
-				}
-			}
-			if closing := strings.Index(remaining[searchFrom:], "```"); closing >= 0 {
-				end = searchFrom + closing + 3
-			}
+			end = findClosingFenceEnd(remaining)
 		case "{":
 			decoder := json.NewDecoder(strings.NewReader(remaining))
 			var value json.RawMessage
@@ -118,6 +102,69 @@ func fenceStream(pending, fragment string, tail int, hold func(fence string) boo
 		remaining = remaining[end:]
 	}
 	return output.String(), ""
+}
+
+func findClosingFenceEnd(remaining string) int {
+	newline := strings.IndexByte(remaining[3:], '\n')
+	if newline < 0 {
+		// Inline single-line fence such as ```json {"a":1}```
+		if closing := strings.Index(remaining[3:], "```"); closing >= 0 {
+			return 3 + closing + 3
+		}
+		return 0
+	}
+	bodyStart := 3 + newline + 1
+	body := remaining[bodyStart:]
+	if strings.HasPrefix(strings.TrimSpace(body), "{") {
+		decoder := json.NewDecoder(strings.NewReader(body))
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err == nil {
+			afterJSON := bodyStart + int(decoder.InputOffset())
+			if closing := strings.Index(remaining[afterJSON:], "```"); closing >= 0 {
+				return afterJSON + closing + 3
+			}
+			return 0
+		} else if _, invalid := err.(*json.SyntaxError); !invalid {
+			return 0
+		}
+	}
+	// Track nested ```info fences line-by-line (matching scanTopLevelFences) so a
+	// file-write tool call whose body embeds markdown code blocks is not cut off
+	// at the first inner ```.
+	depth := 1
+	pos := bodyStart
+	for pos < len(remaining) {
+		lineEnd := strings.IndexByte(remaining[pos:], '\n')
+		var rawLine string
+		nextPos := len(remaining)
+		hasNewline := false
+		if lineEnd >= 0 {
+			rawLine = remaining[pos : pos+lineEnd]
+			nextPos = pos + lineEnd + 1
+			hasNewline = true
+		} else {
+			rawLine = remaining[pos:]
+		}
+		trimmed := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if strings.HasPrefix(trimmed, "```") {
+			afterTicks := trimmed[3:]
+			rest := strings.TrimSpace(afterTicks)
+			if rest == "" {
+				depth--
+				if depth == 0 {
+					closeIdx := strings.Index(remaining[pos:], "```")
+					return pos + closeIdx + 3
+				}
+			} else if hasNewline && afterTicks[0] != ' ' && afterTicks[0] != '\t' && !strings.Contains(rest, "`") && len(strings.Fields(rest)) == 1 {
+				depth++
+			} else if depth == 1 && (!hasNewline || afterTicks[0] == ' ' || afterTicks[0] == '\t') {
+				closeIdx := strings.Index(remaining[pos:], "```")
+				return pos + closeIdx + 3
+			}
+		}
+		pos = nextPos
+	}
+	return 0
 }
 
 func isToolProtocolText(text string, tools []map[string]any, choice any) bool {

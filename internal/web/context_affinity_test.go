@@ -123,3 +123,31 @@ func TestContextAffinityEvictionClearsTenantIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestContextAffinityRoundRobinsEvenWhenAllAccountsRecentlyUsed(t *testing.T) {
+	s := &Server{tokens: testAccountFiles(t), accountPool: newAccountHealth(), accountConcurrency: newAccountConcurrency()}
+	c := newContextAffinity()
+	accounts := s.tokens.List()
+	if len(accounts) < 2 {
+		t.Skip("need at least 2 accounts")
+	}
+	// Mark every account as used within the last 5 minutes.
+	for i, acc := range accounts {
+		k := "seed-" + acc.ID
+		c.bindings[k] = contextBinding{AccountID: acc.ID, LastUsedAt: time.Now(), Tenant: "seed", Hash: k}
+		_ = i
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(accounts)*2; i++ {
+		r := tenantReq("newapi-channel-key", "203.0.113.9", "Go-http-client/1.1")
+		body := &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "distinct customer prompt " + string(rune('A'+i))}}}
+		accID, ok := c.Resolve(s, r, body)
+		if !ok || accID == "" {
+			t.Fatalf("Resolve failed on iter %d", i)
+		}
+		seen[accID] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("all requests pinned to single account %v when pool was warm", seen)
+	}
+}

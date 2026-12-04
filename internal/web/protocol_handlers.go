@@ -20,14 +20,16 @@ import (
 	"github.com/google/uuid"
 )
 
-// responseNamespace builds the dual isolation key tenant\x00session so a
-// tenant can never read another tenant's response, and even within the same
-// tenant two explicit sessions (X-M365-Session-Id) cannot cross-read. The
-// scheme matches session_resolver.explicitKey and userSessionStore.userKey.
-func responseNamespace(tenant, sessionID string) string { return tenant + "\x00" + sessionID }
+// responseNamespace builds the isolation key tenant\x00user\x00session so a
+// tenant can never read another tenant's response, two end-users multiplexed
+// under one API key via `user` cannot cross-read, and two explicit sessions
+// (X-M365-Session-Id / Session-Id) cannot cross-read.
+func responseNamespace(tenant, user, sessionID string) string {
+	return tenant + "\x00" + strings.TrimSpace(user) + "\x00" + sessionID
+}
 
 func responseSessionID(r *http.Request) string {
-	return strings.TrimSpace(r.Header.Get(sessionHeaderName))
+	return explicitSessionHeader(r)
 }
 
 func tenantHashPrefix(tenant string) string {
@@ -314,7 +316,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	sessionID := responseSessionID(r)
-	nsKey := responseNamespace(tenant, sessionID)
+	nsKey := responseNamespace(tenant, o.User, sessionID)
 	stored := append([]oaiMsg(nil), o.Messages...)
 	storedTools := append([]chathub.Tool(nil), o.Tools...)
 	var storedToolCalls []map[string]any
@@ -338,7 +340,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 				},
 			})
 		}
-		stored = append(stored, oaiMsg{Role: "assistant", ToolCalls: storedToolCalls})
+		stored = append(stored, oaiMsg{Role: "assistant", Content: text.String(), ToolCalls: storedToolCalls})
 	} else if text.Len() > 0 {
 		stored = append(stored, oaiMsg{Role: "assistant", Content: text.String()})
 	}
@@ -349,7 +351,22 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		bucket = map[string]*RespNode{}
 		s.responseMessages[nsKey] = bucket
 	}
-	bucket[id] = &RespNode{At: time.Now(), Messages: stored, Tools: storedTools, ToolCalls: toolCallsMap, Version: 1, Consumed: false, Tenant: tenant, SessionID: sessionID}
+	for k, h := range bucket {
+		if time.Since(h.At) > time.Hour {
+			delete(bucket, k)
+		}
+	}
+	if len(bucket) >= maxResponsesPerTenant {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, h := range bucket {
+			if oldestKey == "" || h.At.Before(oldestAt) {
+				oldestKey, oldestAt = k, h.At
+			}
+		}
+		delete(bucket, oldestKey)
+	}
+	bucket[id] = &RespNode{At: time.Now(), Messages: stored, Tools: storedTools, ToolCalls: toolCallsMap, Version: 1, Consumed: false, Tenant: tenant, SessionID: sessionID, ChainKey: o.PromptCacheKey}
 	s.responseMu.Unlock()
 
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": localUsageMetadata(estimate.Source)}
@@ -401,7 +418,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sessionID := responseSessionID(r)
-	nsKey := responseNamespace(tenant, sessionID)
+	nsKey := responseNamespace(tenant, o.User, sessionID)
 	if body.PreviousResponseID != "" {
 		toolIDs := extractResponsesToolOutputIDs(body.Input)
 		s.responseMu.Lock()
@@ -461,6 +478,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		prior.Consumed = true
 		messages := append([]oaiMsg(nil), prior.Messages...)
 		priorTools := append([]chathub.Tool(nil), prior.Tools...)
+		priorChainKey := prior.ChainKey
 		newVersion := prior.Version
 		parentToolCount := len(prior.ToolCalls)
 		s.responseMu.Unlock()
@@ -468,10 +486,15 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		if s.debug != nil {
 			s.debug.add(debugRecord{ID: "resp_" + uuid.NewString(), At: time.Now(), Path: "/v1/responses", Method: "POST", Status: 200, Level: "info", Gateway: map[string]any{"previous_response_id": body.PreviousResponseID, "tenantHash": tenantHashPrefix(tenant), "session": sessionHashPrefix(sessionID), "tool_ids": toolIDs, "version": newVersion, "parentToolCalls": parentToolCount, "action": "consumed"}})
 		}
+		if o.PromptCacheKey == "" && priorChainKey != "" {
+			o.PromptCacheKey = priorChainKey
+		}
 		o.Messages = append(messages, o.Messages...)
 		if len(o.Tools) == 0 && len(priorTools) > 0 {
 			o.Tools = priorTools
 		}
+	} else if (o.Metadata == nil || !o.Metadata.CopilotTempSession) && o.PromptCacheKey == "" && o.SessionKey == "" && sessionID == "" {
+		o.PromptCacheKey = "respchain_" + uuid.NewString()
 	}
 	if body.Stream {
 		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"))
@@ -556,7 +579,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 			}
 			delete(bucket, oldestKey)
 		}
-		bucket[publicID] = &RespNode{At: time.Now(), Messages: stored, Tools: append([]chathub.Tool(nil), o.Tools...), ToolCalls: toolCallsMap, Version: 1, Consumed: false, ParentID: body.PreviousResponseID, Tenant: tenant, SessionID: sessionID}
+		bucket[publicID] = &RespNode{At: time.Now(), Messages: stored, Tools: append([]chathub.Tool(nil), o.Tools...), ToolCalls: toolCallsMap, Version: 1, Consumed: false, ParentID: body.PreviousResponseID, Tenant: tenant, SessionID: sessionID, ChainKey: o.PromptCacheKey}
 		s.responseMu.Unlock()
 		log.Printf("[responses-audit] tenantHash=%s session=%s new=%s parent=%s toolCalls=%d version=1", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), publicID, body.PreviousResponseID, len(toolCallsMap))
 	}

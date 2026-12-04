@@ -120,3 +120,120 @@ func TestIsKnownPublicModel(t *testing.T) {
 		t.Fatal("unknown model reported known")
 	}
 }
+
+func TestResponsesCoalescesParallelToolCallsAndMatchesStoredPrefix(t *testing.T) {
+	// Turn 1 stored history in sessionResolver when assistant emitted intro prose + 2 parallel calls.
+	storedTurn1 := []oaiMsg{
+		{Role: "user", Content: "read both files"},
+		{
+			Role:    "assistant",
+			Content: "Reading both files now.\n",
+			ToolCalls: []map[string]any{
+				{"id": "call_1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`}},
+				{"id": "call_2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"b.go"}`}},
+			},
+		},
+	}
+
+	// Turn 2 incoming stateless /v1/responses history from Codex CLI.
+	r := responsesRequest{
+		Model:          "gpt-5.4",
+		PromptCacheKey: "codex-session-parallel",
+		Input: []any{
+			map[string]any{"role": "user", "content": "read both files"},
+			map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Reading both files now.\n"}}},
+			map[string]any{"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": `{"path":"a.go"}`},
+			map[string]any{"type": "function_call", "call_id": "call_2", "name": "read_file", "arguments": `{"path":"b.go"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "package a"},
+			map[string]any{"type": "function_call_output", "call_id": "call_2", "output": "package b"},
+		},
+	}
+	o, err := r.openAI()
+	if err != nil {
+		t.Fatalf("responses openAI(): %v", err)
+	}
+	if err := validateToolConversation(o.Messages); err != nil {
+		t.Fatalf("coalesced parallel responses tool conversation rejected: %v (msgs=%+v)", err, o.Messages)
+	}
+	if n := contextPrefixLen(storedTurn1, o.Messages); n != len(storedTurn1) {
+		t.Fatalf("expected prefix match %d on parallel tool continuation, got %d (msgs=%+v)", len(storedTurn1), n, o.Messages)
+	}
+}
+
+func TestAnthropicClaudeCodeMultiTurnToolAndImageResultUnification(t *testing.T) {
+	storedTurn1 := []oaiMsg{
+		{Role: "system", Content: []any{map[string]any{"type": "text", "text": "You are Claude Code."}}},
+		{Role: "user", Content: "check screenshot and run ls"},
+		{
+			Role:    "assistant",
+			Content: "我将执行检查：\n",
+			ToolCalls: []map[string]any{
+				{"id": "toolu_1", "type": "function", "function": map[string]any{"name": "Bash", "arguments": `{"command":"ls"}`}},
+				{"id": "toolu_2", "type": "function", "function": map[string]any{"name": "Screenshot", "arguments": `{}`}},
+			},
+		},
+	}
+
+	r := anthropicRequest{
+		Model:    "claude-sonnet-4-5",
+		System:   []any{map[string]any{"type": "text", "text": "You are Claude Code."}},
+		Thinking: map[string]any{"type": "enabled", "budget_tokens": float64(16000)},
+		ToolChoice: "any",
+		Metadata: map[string]any{
+			"user_id": "user_hash_account_uuid_session_claude99887766",
+		},
+		Messages: []anthropicMessage{
+			{Role: "user", Content: "check screenshot and run ls"},
+			{
+				Role: "assistant",
+				Content: []any{
+					map[string]any{"type": "thinking", "thinking": "Need Bash and Screenshot."},
+					map[string]any{"type": "text", "text": "我将执行检查：\n"},
+					map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "ls"}},
+					map[string]any{"type": "tool_use", "id": "toolu_2", "name": "Screenshot", "input": map[string]any{}},
+				},
+			},
+			{
+				Role: "user",
+				Content: []any{
+					map[string]any{
+						"type":        "tool_result",
+						"tool_use_id": "toolu_1",
+						"is_error":    true,
+						"content":     []any{map[string]any{"type": "text", "text": "permission denied"}},
+					},
+					map[string]any{
+						"type":        "tool_result",
+						"tool_use_id": "toolu_2",
+						"content": []any{
+							map[string]any{"type": "text", "text": "captured screen"},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+						},
+					},
+					map[string]any{"type": "text", "text": "<system-reminder>Check error carefully.</system-reminder>"},
+				},
+			},
+		},
+	}
+
+	o, err := r.openAI()
+	if err != nil {
+		t.Fatalf("anthropic openAI(): %v", err)
+	}
+	if o.ReasoningEffort != "high" || o.ToolChoice != "required" {
+		t.Fatalf("thinking/tool_choice not mapped: effort=%q choice=%v", o.ReasoningEffort, o.ToolChoice)
+	}
+	if err := validateToolConversation(o.Messages); err != nil {
+		t.Fatalf("Claude multi-turn tool conversation rejected: %v (msgs=%+v)", err, o.Messages)
+	}
+	if n := contextPrefixLen(storedTurn1, o.Messages); n != len(storedTurn1) {
+		t.Fatalf("Claude streaming intro+tool_use turn failed prefix match: got %d want %d", n, len(storedTurn1))
+	}
+	flat, atts := flattenPromptMessages(o.Messages, nil)
+	if !strings.Contains(flat, "[tool_error]\npermission denied") {
+		t.Fatalf("expected tool_error preserved in flattened prompt, got:\n%s", flat)
+	}
+	if strings.Contains(flat, "iVBORw0KGgo=") || len(atts) != 1 || !strings.HasPrefix(atts[0].URL, "data:image/png;base64,") {
+		t.Fatalf("expected screenshot extracted as attachment rather than raw base64 JSON: atts=%+v flat=%s", atts, flat)
+	}
+}

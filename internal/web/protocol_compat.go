@@ -21,6 +21,7 @@ type responsesRequest struct {
 	Reasoning          *reasoningConfig `json:"reasoning,omitempty"`
 	PreviousResponseID string           `json:"previous_response_id,omitempty"`
 	Conversation       string           `json:"conversation,omitempty"`
+	PromptCacheKey     string           `json:"prompt_cache_key,omitempty"`
 	NewConversation    bool             `json:"new_conversation,omitempty"`
 	Temperature        *float64         `json:"temperature,omitempty"`
 	TopP               *float64         `json:"top_p,omitempty"`
@@ -31,7 +32,10 @@ type responsesRequest struct {
 const customExecWorkspaceInstruction = `You are operating through the caller's local OpenCode execution bridge. Never use, request, or mention Microsoft 365/Copilot native tools. The only permitted execution tool is the caller-provided custom exec tool, which can read, create, and edit any project file directly (for example via node, python, cat, or shell scripts). Never claim you lack file-editing tools — use exec to inspect and modify files directly. The executor already starts in the caller-selected project workspace. Use relative paths only; never guess, cd to, or write under /root, /workspace, /tmp, or any other absolute project path. Inspect pwd and ls before changes. Do not create files outside the current working directory. Never claim a file was created, modified, or verified until custom exec returns a successful result. After every execution, use custom exec to verify the result.`
 
 func (r responsesRequest) openAI() (oaiReq, error) {
-	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: r.ToolChoice, User: r.User}
+	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: r.ToolChoice, User: r.User, PromptCacheKey: strings.TrimSpace(r.PromptCacheKey)}
+	if conv := strings.TrimSpace(r.Conversation); conv != "" && !r.NewConversation {
+		o.SessionKey = conv
+	}
 	// Forward request metadata so /v1/responses clients can use
 	// metadata.copilot_temp_session, and treat new_conversation as an explicit
 	// request to avoid reusing the cached conversation (issue #79).
@@ -113,12 +117,14 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 						args = x
 					}
 				}
-				o.Messages = append(o.Messages, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": mustJSON(args)}}}})
+				tc := map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": mustJSON(args)}}
+				appendResponsesAssistantToolCall(&o.Messages, tc)
 			case "custom_tool_call":
 				id, _ := m["call_id"].(string)
 				name, _ := m["name"].(string)
 				input, _ := m["input"].(string)
-				o.Messages = append(o.Messages, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": id, "type": "custom", "function": map[string]any{"name": name, "arguments": mustJSON(map[string]any{"input": input})}}}})
+				tc := map[string]any{"id": id, "type": "custom", "function": map[string]any{"name": name, "arguments": mustJSON(map[string]any{"input": input})}}
+				appendResponsesAssistantToolCall(&o.Messages, tc)
 			default:
 				role, _ := m["role"].(string)
 				if role == "" {
@@ -212,13 +218,129 @@ type anthropicRequest struct {
 	Messages      []anthropicMessage `json:"messages"`
 	Tools         []anthropicTool    `json:"tools,omitempty"`
 	ToolChoice    any                `json:"tool_choice,omitempty"`
+	Thinking      map[string]any     `json:"thinking,omitempty"`
 	Stream        bool               `json:"stream,omitempty"`
 	MaxTokens     int                `json:"max_tokens,omitempty"`
 	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Metadata      map[string]any     `json:"metadata,omitempty"`
+}
+
+func appendResponsesAssistantToolCall(msgs *[]oaiMsg, tc map[string]any) {
+	if n := len(*msgs); n > 0 && (*msgs)[n-1].Role == "assistant" {
+		(*msgs)[n-1].ToolCalls = append((*msgs)[n-1].ToolCalls, tc)
+		return
+	}
+	*msgs = append(*msgs, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{tc}})
+}
+
+func anthropicImageBlockToOAI(b map[string]any) (map[string]any, bool) {
+	source, _ := b["source"].(map[string]any)
+	if source == nil {
+		return nil, false
+	}
+	srcType, _ := source["type"].(string)
+	switch srcType {
+	case "base64":
+		data, _ := source["data"].(string)
+		media, _ := source["media_type"].(string)
+		if data != "" {
+			if media == "" {
+				media = "application/octet-stream"
+			}
+			return map[string]any{
+				"type":      "input_image",
+				"image_url": "data:" + media + ";base64," + data,
+			}, true
+		}
+	case "url":
+		u, _ := source["url"].(string)
+		if u != "" {
+			return map[string]any{
+				"type":      "input_image",
+				"image_url": u,
+			}, true
+		}
+	}
+	return nil, false
+}
+
+func normalizeAnthropicToolResultContent(raw any, isError bool) any {
+	prefix := ""
+	if isError {
+		prefix = "[tool_error]\n"
+	}
+	switch v := raw.(type) {
+	case nil:
+		return strings.TrimSuffix(prefix, "\n")
+	case string:
+		if prefix != "" && !strings.HasPrefix(v, "[tool_error]") {
+			return prefix + v
+		}
+		return v
+	case []any:
+		var textBuf strings.Builder
+		var parts []any
+		hasMedia := false
+		if prefix != "" {
+			textBuf.WriteString(prefix)
+			parts = append(parts, map[string]any{"type": "text", "text": prefix})
+		}
+		for _, item := range v {
+			bm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch bm["type"] {
+			case "text":
+				if t, _ := bm["text"].(string); t != "" {
+					if textBuf.Len() > len(prefix) {
+						textBuf.WriteByte('\n')
+					}
+					textBuf.WriteString(t)
+					parts = append(parts, map[string]any{"type": "text", "text": t})
+				}
+			case "image":
+				if img, ok := anthropicImageBlockToOAI(bm); ok {
+					hasMedia = true
+					parts = append(parts, img)
+				}
+			}
+		}
+		if hasMedia {
+			return parts
+		}
+		return textBuf.String()
+	default:
+		if prefix != "" {
+			return prefix + mustJSON(v)
+		}
+		return v
+	}
 }
 
 func (r anthropicRequest) openAI() (oaiReq, error) {
 	o := oaiReq{Model: r.Model, Stream: r.Stream}
+	if r.Metadata != nil {
+		if uid, ok := r.Metadata["user_id"].(string); ok && strings.TrimSpace(uid) != "" {
+			o.User = strings.TrimSpace(uid)
+		}
+		if sid, ok := r.Metadata["session_id"].(string); ok && strings.TrimSpace(sid) != "" {
+			o.PromptCacheKey = "anthsess:" + strings.TrimSpace(sid)
+		}
+		if temp, ok := r.Metadata["copilot_temp_session"].(bool); ok && temp {
+			o.Metadata = &oaiMetadata{CopilotTempSession: true}
+		}
+	}
+	if r.Thinking != nil {
+		if tType, _ := r.Thinking["type"].(string); tType == "enabled" || tType == "adaptive" {
+			effort := "medium"
+			if budget, ok := r.Thinking["budget_tokens"].(float64); ok && budget >= 8000 {
+				effort = "high"
+			}
+			o.ReasoningEffort = effort
+			o.Reasoning = &reasoningConfig{Effort: effort}
+		}
+	}
 	if r.MaxTokens > 0 {
 		mt := r.MaxTokens
 		o.MaxCompletionTokens = &mt
@@ -240,6 +362,7 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 		}
 		var text []any
 		var calls []map[string]any
+		var reasoningBuf strings.Builder
 		for _, raw := range blocks {
 			b, ok := raw.(map[string]any)
 			if !ok {
@@ -247,44 +370,30 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 			}
 			typ, _ := b["type"].(string)
 			switch typ {
+			case "thinking":
+				if th, _ := b["thinking"].(string); th != "" {
+					reasoningBuf.WriteString(th)
+				}
 			case "text":
 				text = append(text, b)
 			case "image":
-				source, _ := b["source"].(map[string]any)
-				if source != nil {
-					srcType, _ := source["type"].(string)
-					switch srcType {
-					case "base64":
-						data, _ := source["data"].(string)
-						media, _ := source["media_type"].(string)
-						if data != "" {
-							if media == "" {
-								media = "application/octet-stream"
-							}
-							text = append(text, map[string]any{
-								"type":      "input_image",
-								"image_url": "data:" + media + ";base64," + data,
-							})
-						}
-					case "url":
-						url, _ := source["url"].(string)
-						if url != "" {
-							text = append(text, map[string]any{
-								"type":      "input_image",
-								"image_url": url,
-							})
-						}
-					}
+				if img, ok := anthropicImageBlockToOAI(b); ok {
+					text = append(text, img)
 				}
 			case "tool_use":
 				calls = append(calls, map[string]any{"id": b["id"], "type": "function", "function": map[string]any{"name": b["name"], "arguments": mustJSON(b["input"])}})
 			case "tool_result":
+				if len(text) > 0 {
+					o.Messages = append(o.Messages, oaiMsg{Role: m.Role, Content: text})
+					text = nil
+				}
 				id, _ := b["tool_use_id"].(string)
-				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: id, Content: b["content"]})
+				isErr, _ := b["is_error"].(bool)
+				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: id, Content: normalizeAnthropicToolResultContent(b["content"], isErr)})
 			}
 		}
 		if len(text) > 0 || len(calls) > 0 {
-			o.Messages = append(o.Messages, oaiMsg{Role: m.Role, Content: text, ToolCalls: calls})
+			o.Messages = append(o.Messages, oaiMsg{Role: m.Role, Content: text, ToolCalls: calls, ReasoningContent: reasoningBuf.String()})
 		}
 	}
 	for _, t := range r.Tools {
@@ -292,7 +401,17 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 		b, _ := json.Marshal(f)
 		o.Tools = append(o.Tools, chathub.Tool{Type: "function", Function: b})
 	}
-	if c, ok := r.ToolChoice.(map[string]any); ok {
+	switch c := r.ToolChoice.(type) {
+	case string:
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "auto":
+			o.ToolChoice = "auto"
+		case "any", "required":
+			o.ToolChoice = "required"
+		case "none":
+			o.ToolChoice = "none"
+		}
+	case map[string]any:
 		switch c["type"] {
 		case "auto":
 			o.ToolChoice = "auto"

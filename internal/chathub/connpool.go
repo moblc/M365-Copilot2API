@@ -30,7 +30,16 @@ type PooledIDs struct {
 	RequestID      string
 }
 
-func poolVariant(licenseType, scenario string) string { return licenseType + "|" + scenario }
+func poolVariant(licenseType, scenario string) string {
+	return poolVariantWithOptions(licenseType, scenario, false)
+}
+
+func poolVariantWithOptions(licenseType, scenario string, disableMemory bool) string {
+	if disableMemory {
+		return licenseType + "|" + scenario + "|disableMemory=1"
+	}
+	return licenseType + "|" + scenario
+}
 
 const maxPoolPerKey = 2
 
@@ -63,12 +72,16 @@ func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
 // reports false when none matches. A socket is only ever used for one request:
 // it is never put back, so frames or upstream conversation state from one
 // caller can never reach another. The socket must also have been dialed with
-// the same licenseType/scenario as the request that wants it.
+// the same licenseType/scenario/disableMemory flags as the request that wants it.
 func (p *ConnPool) Take(oid, tid, licenseType, scenario string) (*websocket.Conn, PooledIDs, bool) {
+	return p.TakeWithOptions(oid, tid, licenseType, scenario, false)
+}
+
+func (p *ConnPool) TakeWithOptions(oid, tid, licenseType, scenario string, disableMemory bool) (*websocket.Conn, PooledIDs, bool) {
 	if p == nil {
 		return nil, PooledIDs{}, false
 	}
-	want := poolVariant(licenseType, scenario)
+	want := poolVariantWithOptions(licenseType, scenario, disableMemory)
 	key := p.key(oid, tid)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -95,20 +108,35 @@ func (p *ConnPool) Take(oid, tid, licenseType, scenario string) (*websocket.Conn
 // its own fresh session/conversation/request IDs, remembered alongside it so
 // the consuming request can adopt them.
 func (p *ConnPool) Warm(ctx context.Context, acc Account, licenseType, scenario string) bool {
+	return p.WarmWithOptions(ctx, acc, licenseType, scenario, false)
+}
+
+func (p *ConnPool) countVariantLocked(key, want string, now time.Time) int {
+	n := 0
+	for _, pc := range p.conns[key] {
+		if now.Sub(pc.created) < 2*time.Minute && pc.handshook && pc.variant == want {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *ConnPool) WarmWithOptions(ctx context.Context, acc Account, licenseType, scenario string, disableMemory bool) bool {
 	if p == nil || acc.OID == "" || acc.TID == "" || acc.AccessToken == "" {
 		return false
 	}
 	key := p.key(acc.OID, acc.TID)
+	want := poolVariantWithOptions(licenseType, scenario, disableMemory)
 
 	p.mu.Lock()
-	if len(p.conns[key]) >= maxPoolPerKey {
+	if p.countVariantLocked(key, want, time.Now()) >= maxPoolPerKey {
 		p.mu.Unlock()
 		return false
 	}
 	p.mu.Unlock()
 
 	ids := PooledIDs{SessionID: uuid.NewString(), ConversationID: uuid.NewString(), RequestID: uuid.NewString()}
-	wsURL, err := BuildWSURL(acc, ids.SessionID, ids.ConversationID, ids.RequestID, licenseType, scenario)
+	wsURL, err := BuildWSURLWithOptions(acc, ids.SessionID, ids.ConversationID, ids.RequestID, licenseType, scenario, disableMemory)
 	if err != nil {
 		return false
 	}
@@ -137,15 +165,15 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, licenseType, scenario 
 	_ = conn.SetReadDeadline(time.Time{})
 
 	p.mu.Lock()
-	if len(p.conns[key]) >= maxPoolPerKey {
+	if p.countVariantLocked(key, want, time.Now()) >= maxPoolPerKey {
 		conn.Close()
 		p.mu.Unlock()
 		return false
 	}
-	p.conns[key] = append(p.conns[key], &pooledConn{conn: conn, created: time.Now(), handshook: true, ids: ids, variant: poolVariant(licenseType, scenario)})
+	p.conns[key] = append(p.conns[key], &pooledConn{conn: conn, created: time.Now(), handshook: true, ids: ids, variant: want})
 	p.mu.Unlock()
 
-	log.Printf("[connpool] warmed connection oid=%s tid=%s", acc.OID, acc.TID)
+	log.Printf("[connpool] warmed connection oid=%s tid=%s disableMemory=%t", acc.OID, acc.TID, disableMemory)
 	return true
 }
 
@@ -165,6 +193,16 @@ func (p *ConnPool) Idle(oid, tid string) int {
 		}
 	}
 	return n
+}
+
+func (p *ConnPool) IdleWithOptions(oid, tid, licenseType, scenario string, disableMemory bool) int {
+	if p == nil {
+		return 0
+	}
+	want := poolVariantWithOptions(licenseType, scenario, disableMemory)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.countVariantLocked(p.key(oid, tid), want, time.Now())
 }
 
 func (p *ConnPool) GC() {

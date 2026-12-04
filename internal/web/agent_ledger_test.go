@@ -88,6 +88,23 @@ func TestAgentLedgerDetectsRepeatedCallAndRoundLimit(t *testing.T) {
 	if err := l.CanContinue(3); err == nil {
 		t.Fatal("expected round limit")
 	}
+
+	// Non-consecutive verification commands interspersed between edits (e.g.
+	// edit -> test -> edit -> test x5) must NOT trigger StuckLoop.
+	var interleaved []oaiMsg
+	for i := 0; i < 6; i++ {
+		editID := fmt.Sprintf("e%d", i)
+		testID := fmt.Sprintf("t%d", i)
+		interleaved = append(interleaved,
+			oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": editID, "type": "function", "function": map[string]any{"name": "edit_file", "arguments": fmt.Sprintf("{\"file\":\"f%d.go\"}", i)}}}},
+			oaiMsg{Role: "tool", ToolCallID: editID, Content: "updated"},
+			oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": testID, "type": "function", "function": map[string]any{"name": "bash", "arguments": "{\"command\":\"go test ./...\"}"}}}},
+			oaiMsg{Role: "tool", ToolCallID: testID, Content: "PASS"},
+		)
+	}
+	if il := buildAgentLedger(interleaved); il.StuckLoop {
+		t.Fatalf("interleaved test runs falsely flagged StuckLoop: %+v", il)
+	}
 }
 
 func TestActiveMessagesIgnoresOlderToolHistory(t *testing.T) {

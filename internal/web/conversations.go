@@ -28,7 +28,7 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json")
 		return
 	}
-	s.conversationManager.Delete(body.ID)
+	s.dropConversation(body.ID)
 	s.sessions.delete(body.ID)
 	jsonOut(w, map[string]string{"status": "deleted"})
 }
@@ -141,18 +141,28 @@ func (s *Server) handleM365Conversations(w http.ResponseWriter, r *http.Request)
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	if m365CloudClient == nil && len(s.sessionResolver.ListSessions()) == 0 {
+	clients := s.allAccountCloudClients()
+	if len(clients) == 0 && len(s.sessionResolver.ListSessions()) == 0 {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "m365_not_configured", "M365 cloud client not configured. Please add an M365 account first via PKCE authorization.")
 		return
 	}
 	rows := make(map[string]map[string]any)
 	var cloudErr error
-	if m365CloudClient != nil {
-		var chats []map[string]any
-		chats, cloudErr = m365CloudClient.ListConversations()
+	for acctID, cc := range clients {
+		chats, err := cc.ListConversations()
+		if err != nil {
+			cloudErr = err
+			continue
+		}
 		for _, chat := range chats {
 			conversationID, _ := chat["conversationId"].(string)
 			if conversationID != "" {
+				if acctID != "default" {
+					chat["accountId"] = acctID
+					if account, found := s.tokens.Get(acctID); found {
+						chat["accountEmail"] = account.Email
+					}
+				}
 				rows[conversationID] = chat
 			}
 		}
@@ -269,19 +279,47 @@ func (s *Server) handleM365Delete(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	if m365CloudClient == nil {
+	clients := s.allAccountCloudClients()
+	if len(clients) == 0 {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "m365_not_configured", "M365 cloud client not configured. Please add an M365 account first via PKCE authorization.")
 		return
 	}
 	var body struct {
 		ConversationID string `json:"conversation_id"`
+		AccountID      string `json:"account_id,omitempty"`
 	}
 	if json.NewDecoder(r.Body).Decode(&body) != nil || body.ConversationID == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json")
 		return
 	}
-	if err := m365CloudClient.DeleteConversation(body.ConversationID); err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "m365_error", err.Error())
+	targetAcct := strings.TrimSpace(body.AccountID)
+	if targetAcct == "" && s.sessionResolver != nil {
+		if sess, ok := s.sessionResolver.GetConversation(body.ConversationID); ok {
+			targetAcct = sess.AccountID
+		}
+	}
+	if targetAcct != "" {
+		if cc := s.cloudClientForAccount(targetAcct); cc != nil {
+			if err := cc.DeleteConversation(body.ConversationID); err != nil {
+				writeOpenAIError(w, http.StatusBadGateway, "m365_error", err.Error())
+				return
+			}
+			s.dropConversation(body.ConversationID)
+			jsonOut(w, map[string]any{"status": "deleted", "conversation_id": body.ConversationID})
+			return
+		}
+	}
+	var lastErr error
+	deletedAny := false
+	for _, cc := range clients {
+		if err := cc.DeleteConversation(body.ConversationID); err != nil {
+			lastErr = err
+		} else {
+			deletedAny = true
+		}
+	}
+	if !deletedAny && lastErr != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "m365_error", lastErr.Error())
 		return
 	}
 	s.dropConversation(body.ConversationID)
@@ -293,7 +331,8 @@ func (s *Server) handleM365Cleanup(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	if m365CloudClient == nil {
+	clients := s.allAccountCloudClients()
+	if len(clients) == 0 {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "m365_not_configured", "M365 cloud client not configured. Please add an M365 account first via PKCE authorization.")
 		return
 	}
@@ -312,12 +351,23 @@ func (s *Server) handleM365Cleanup(w http.ResponseWriter, r *http.Request) {
 		keepN = 5
 	}
 
-	deleted, err := m365CloudClient.CleanupOldConversations(maxAge, keepN)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "m365_error", err.Error())
+	totalDeleted := 0
+	var lastErr error
+	succeeded := 0
+	for _, cc := range clients {
+		deleted, err := cc.CleanupOldConversations(maxAge, keepN)
+		totalDeleted += deleted
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		succeeded++
+	}
+	if succeeded == 0 && lastErr != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "m365_error", lastErr.Error())
 		return
 	}
-	jsonOut(w, map[string]any{"status": "cleaned", "deleted": deleted})
+	jsonOut(w, map[string]any{"status": "cleaned", "deleted": totalDeleted, "accounts": len(clients)})
 }
 
 func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {

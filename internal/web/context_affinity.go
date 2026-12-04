@@ -30,6 +30,15 @@ type contextBinding struct {
 	Messages       []oaiMsg  `json:"messages,omitempty"`
 	ExplicitID     string    `json:"explicitId,omitempty"`
 	Tenant         string    `json:"tenant,omitempty"`
+	User           string    `json:"user,omitempty"`
+	IPFinger       string    `json:"ipFinger,omitempty"`
+}
+
+func affinityScope(tenant, user string) string {
+	if user == "" {
+		return tenant
+	}
+	return tenant + "\x00" + user
 }
 
 type contextAffinity struct {
@@ -54,15 +63,16 @@ func newContextAffinity() *contextAffinity {
 func (c *contextAffinity) evictLocked(now time.Time) {
 	for k, b := range c.bindings {
 		if now.Sub(b.LastUsedAt) > c.ttl {
+			scope := affinityScope(b.Tenant, b.User)
 			delete(c.bindings, k)
 			if b.Hash != "" {
-				if c.byHash[b.Tenant+":"+b.Hash] == k {
-					delete(c.byHash, b.Tenant+":"+b.Hash)
+				if c.byHash[scope+":"+b.Hash] == k {
+					delete(c.byHash, scope+":"+b.Hash)
 				}
 			}
 			if b.ExplicitID != "" {
-				if c.byExplicit[b.Tenant+":"+b.ExplicitID] == k {
-					delete(c.byExplicit, b.Tenant+":"+b.ExplicitID)
+				if c.byExplicit[scope+":"+b.ExplicitID] == k {
+					delete(c.byExplicit, scope+":"+b.ExplicitID)
 				}
 			}
 		}
@@ -79,12 +89,13 @@ func (c *contextAffinity) evictLocked(now time.Time) {
 	sort.Slice(ids, func(i, j int) bool { return last[ids[i]].Before(last[ids[j]]) })
 	for _, k := range ids[:len(c.bindings)-c.max] {
 		b := c.bindings[k]
+		scope := affinityScope(b.Tenant, b.User)
 		delete(c.bindings, k)
-		if b.Hash != "" && c.byHash[b.Tenant+":"+b.Hash] == k {
-			delete(c.byHash, b.Tenant+":"+b.Hash)
+		if b.Hash != "" && c.byHash[scope+":"+b.Hash] == k {
+			delete(c.byHash, scope+":"+b.Hash)
 		}
-		if b.ExplicitID != "" && c.byExplicit[b.Tenant+":"+b.ExplicitID] == k {
-			delete(c.byExplicit, b.Tenant+":"+b.ExplicitID)
+		if b.ExplicitID != "" && c.byExplicit[scope+":"+b.ExplicitID] == k {
+			delete(c.byExplicit, scope+":"+b.ExplicitID)
 		}
 	}
 }
@@ -170,12 +181,15 @@ func contextHash(messages []oaiMsg) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (c *contextAffinity) lookupPrefixLocked(tenant string, messages []oaiMsg) (string, int) {
+func (c *contextAffinity) lookupPrefixLocked(tenant, user, ipFinger string, messages []oaiMsg) (string, int) {
 	bestKey := ""
 	bestN := 0
 	var bestTime time.Time
 	for k, b := range c.bindings {
-		if b.Tenant != tenant {
+		if b.Tenant != tenant || b.User != user {
+			continue
+		}
+		if b.IPFinger != "" && ipFinger != "" && b.IPFinger != ipFinger {
 			continue
 		}
 		if len(b.Messages) == 0 || len(messages) < len(b.Messages) {
@@ -216,16 +230,22 @@ func (c *contextAffinity) Resolve(s *Server, r *http.Request, body *oaiReq) (str
 		return "", false
 	}
 	tenant := tenantFromRequest(r)
-	explicitID := strings.TrimSpace(r.Header.Get(sessionHeaderName))
-	// Prefer explicit session header as affinity key if present
+	user := body.User
+	scope := affinityScope(tenant, user)
+	ipFinger := clientIPFingerprint(r)
+	explicitID := explicitSessionHeader(r)
+	if explicitID == "" {
+		explicitID = explicitBodySessionAlias(body)
+	}
+	// Prefer explicit session header / body key as affinity key if present
 	if explicitID != "" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.evictLocked(time.Now())
-		scopedKey := tenant + ":" + explicitID
+		scopedKey := scope + ":" + explicitID
 		if key, ok := c.byExplicit[scopedKey]; ok {
 			if b, ok := c.bindings[key]; ok {
-				if b.Tenant == tenant && s.accountUsable(b.AccountID) {
+				if b.Tenant == tenant && b.User == user && s.accountUsable(b.AccountID) {
 					b.LastUsedAt = time.Now()
 					c.bindings[key] = b
 					return b.AccountID, true
@@ -241,11 +261,11 @@ func (c *contextAffinity) Resolve(s *Server, r *http.Request, body *oaiReq) (str
 		if _, exists := c.bindings[key]; exists {
 			key = scopedKey + ":" + contextHash(body.Messages)
 		}
-		b := contextBinding{AccountID: accID, LastUsedAt: time.Now(), Hash: contextHash(body.Messages), Messages: cloneMessages(body.Messages), ExplicitID: explicitID, Tenant: tenant}
+		b := contextBinding{AccountID: accID, LastUsedAt: time.Now(), Hash: contextHash(body.Messages), Messages: cloneMessages(body.Messages), ExplicitID: explicitID, Tenant: tenant, User: user, IPFinger: ipFinger}
 		c.bindings[key] = b
 		c.byExplicit[scopedKey] = key
 		if b.Hash != "" {
-			c.byHash[tenant+":"+b.Hash] = key
+			c.byHash[scope+":"+b.Hash] = key
 		}
 		return accID, true
 	}
@@ -257,19 +277,26 @@ func (c *contextAffinity) Resolve(s *Server, r *http.Request, body *oaiReq) (str
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.evictLocked(time.Now())
-	scopedHash := tenant + ":" + hash
+	if s.implicitSessionReuseDisabled() {
+		accID := c.pickNextHealthyLocked(s)
+		if accID == "" {
+			return "", false
+		}
+		return accID, true
+	}
+	scopedHash := scope + ":" + hash
 	if key, ok := c.byHash[scopedHash]; ok {
 		if b, ok := c.bindings[key]; ok {
-			if b.Tenant == tenant && s.accountUsable(b.AccountID) {
+			if b.Tenant == tenant && b.User == user && (b.IPFinger == "" || ipFinger == "" || b.IPFinger == ipFinger) && s.accountUsable(b.AccountID) {
 				b.LastUsedAt = time.Now()
 				c.bindings[key] = b
 				return b.AccountID, true
 			}
 		}
 	}
-	if key, _ := c.lookupPrefixLocked(tenant, body.Messages); key != "" {
+	if key, _ := c.lookupPrefixLocked(tenant, user, ipFinger, body.Messages); key != "" {
 		if b, ok := c.bindings[key]; ok {
-			if b.Tenant == tenant && s.accountUsable(b.AccountID) {
+			if b.Tenant == tenant && b.User == user && s.accountUsable(b.AccountID) {
 				newHash := hash
 				// migrate binding to new hash (sticky continuation)
 				oldHash := b.Hash
@@ -278,9 +305,9 @@ func (c *contextAffinity) Resolve(s *Server, r *http.Request, body *oaiReq) (str
 				b.LastUsedAt = time.Now()
 				c.bindings[key] = b
 				if oldHash != "" && oldHash != newHash {
-					delete(c.byHash, tenant+":"+oldHash)
+					delete(c.byHash, scope+":"+oldHash)
 				}
-				c.byHash[tenant+":"+newHash] = key
+				c.byHash[scope+":"+newHash] = key
 				return b.AccountID, true
 			}
 		}
@@ -293,7 +320,7 @@ func (c *contextAffinity) Resolve(s *Server, r *http.Request, body *oaiReq) (str
 	if _, exists := c.bindings[key]; exists {
 		key = scopedHash + ":" + hex.EncodeToString([]byte(time.Now().Format(time.RFC3339Nano)))[:8]
 	}
-	b := contextBinding{AccountID: accID, LastUsedAt: time.Now(), Hash: hash, Messages: cloneMessages(body.Messages), Tenant: tenant}
+	b := contextBinding{AccountID: accID, LastUsedAt: time.Now(), Hash: hash, Messages: cloneMessages(body.Messages), Tenant: tenant, User: user, IPFinger: ipFinger}
 	c.bindings[key] = b
 	c.byHash[scopedHash] = key
 	return accID, true
@@ -312,12 +339,34 @@ func (c *contextAffinity) ForgetAccount(accountID string) {
 		if b.AccountID != accountID {
 			continue
 		}
+		scope := affinityScope(b.Tenant, b.User)
 		delete(c.bindings, k)
-		if b.Hash != "" && c.byHash[b.Tenant+":"+b.Hash] == k {
-			delete(c.byHash, b.Tenant+":"+b.Hash)
+		if b.Hash != "" && c.byHash[scope+":"+b.Hash] == k {
+			delete(c.byHash, scope+":"+b.Hash)
 		}
-		if b.ExplicitID != "" && c.byExplicit[b.Tenant+":"+b.ExplicitID] == k {
-			delete(c.byExplicit, b.Tenant+":"+b.ExplicitID)
+		if b.ExplicitID != "" && c.byExplicit[scope+":"+b.ExplicitID] == k {
+			delete(c.byExplicit, scope+":"+b.ExplicitID)
+		}
+	}
+}
+
+func (c *contextAffinity) ForgetConversation(conversationID string) {
+	if c == nil || conversationID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, b := range c.bindings {
+		if b.ConversationID != conversationID {
+			continue
+		}
+		scope := affinityScope(b.Tenant, b.User)
+		delete(c.bindings, k)
+		if b.Hash != "" && c.byHash[scope+":"+b.Hash] == k {
+			delete(c.byHash, scope+":"+b.Hash)
+		}
+		if b.ExplicitID != "" && c.byExplicit[scope+":"+b.ExplicitID] == k {
+			delete(c.byExplicit, scope+":"+b.ExplicitID)
 		}
 	}
 }
@@ -333,40 +382,65 @@ func (c *contextAffinity) pickNextHealthyLocked(s *Server) string {
 			used[b.AccountID] = true
 		}
 	}
-	// prefer unused healthy account in round-robin order
-	var firstHealthy string
-	for attempts := 0; attempts < len(accounts)*2; attempts++ {
+	// Visit each account at most once in round-robin order. Previously looping
+	// len(accounts)*2 times called Next() 2*N times (0 mod N) whenever all N
+	// accounts were recently used, pinning every subsequent request onto the same
+	// first account instead of rotating across the pool.
+	tried := make(map[string]bool, len(accounts))
+	bestFallback := ""
+	bestInflight := int(^uint(0) >> 1)
+	for attempts := 0; len(tried) < len(accounts) && attempts < len(accounts)*2+1; attempts++ {
 		acc, ok := s.tokens.Next()
 		if !ok {
 			break
 		}
-		if !s.accountAvailable(acc.ID) {
+		if tried[acc.ID] {
 			continue
 		}
-		if firstHealthy == "" {
-			firstHealthy = acc.ID
+		tried[acc.ID] = true
+		if !s.accountAvailable(acc.ID) {
+			continue
 		}
 		if !used[acc.ID] {
 			return acc.ID
 		}
+		inf := 0
+		if s.accountConcurrency != nil {
+			inf = s.accountConcurrency.Inflight(acc.ID)
+		}
+		if bestFallback == "" || inf < bestInflight {
+			bestFallback = acc.ID
+			bestInflight = inf
+		}
 	}
-	return firstHealthy
+	// Advance cursor by 1 step after a full N-step scan so consecutive callers
+	// start at the next account rather than repeating 0 mod N.
+	if bestFallback != "" && len(accounts) > 1 {
+		_, _ = s.tokens.Next()
+	}
+	return bestFallback
 }
 
 func (c *contextAffinity) BindConversation(accountID, conversationID, sessionID string, body *oaiReq, r *http.Request) {
-	if c == nil || accountID == "" {
+	if c == nil || accountID == "" || body == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	tenant := tenantFromRequest(r)
+	user := body.User
+	scope := affinityScope(tenant, user)
+	ipFinger := clientIPFingerprint(r)
 	hash := contextHash(body.Messages)
-	explicitID := strings.TrimSpace(r.Header.Get(sessionHeaderName))
-	scopedKey := tenant + ":" + explicitID
-	scopedHash := tenant + ":" + hash
+	explicitID := explicitSessionHeader(r)
+	if explicitID == "" {
+		explicitID = explicitBodySessionAlias(body)
+	}
+	scopedKey := scope + ":" + explicitID
+	scopedHash := scope + ":" + hash
 	if explicitID != "" {
 		if key, ok := c.byExplicit[scopedKey]; ok {
-			if b, ok := c.bindings[key]; ok {
+			if b, ok := c.bindings[key]; ok && b.Tenant == tenant && b.User == user {
 				b.AccountID = accountID
 				b.ConversationID = conversationID
 				b.SessionID = sessionID
@@ -376,7 +450,7 @@ func (c *contextAffinity) BindConversation(accountID, conversationID, sessionID 
 					b.Hash = hash
 					b.Messages = cloneMessages(body.Messages)
 					if oldHash != "" && oldHash != hash {
-						delete(c.byHash, tenant+":"+oldHash)
+						delete(c.byHash, scope+":"+oldHash)
 					}
 					c.byHash[scopedHash] = key
 				}
@@ -387,7 +461,7 @@ func (c *contextAffinity) BindConversation(accountID, conversationID, sessionID 
 	}
 	if hash != "" {
 		if key, ok := c.byHash[scopedHash]; ok {
-			if b, ok := c.bindings[key]; ok {
+			if b, ok := c.bindings[key]; ok && b.Tenant == tenant && b.User == user && (b.IPFinger == "" || ipFinger == "" || b.IPFinger == ipFinger) {
 				b.AccountID = accountID
 				b.ConversationID = conversationID
 				b.SessionID = sessionID
@@ -398,10 +472,10 @@ func (c *contextAffinity) BindConversation(accountID, conversationID, sessionID 
 			}
 		}
 	}
-	//also check prefixmatchfor continuation
-	if key, _ := c.lookupPrefixLocked(tenant, body.Messages); key != "" {
+	// also check prefix match for continuation
+	if key, _ := c.lookupPrefixLocked(tenant, user, ipFinger, body.Messages); key != "" {
 		if b, ok := c.bindings[key]; ok {
-			if b.Tenant == tenant {
+			if b.Tenant == tenant && b.User == user {
 				b.AccountID = accountID
 				b.ConversationID = conversationID
 				b.SessionID = sessionID
@@ -411,7 +485,7 @@ func (c *contextAffinity) BindConversation(accountID, conversationID, sessionID 
 					b.Hash = hash
 					b.Messages = cloneMessages(body.Messages)
 					if oldHash != "" && oldHash != hash {
-						delete(c.byHash, tenant+":"+oldHash)
+						delete(c.byHash, scope+":"+oldHash)
 					}
 					c.byHash[scopedHash] = key
 				}

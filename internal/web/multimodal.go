@@ -57,7 +57,23 @@ func parseContent(c any) (string, []chathub.Attachment) {
 				u = stringValue(raw, "url", "data", "image_url")
 			}
 			if raw, ok := m["source"].(map[string]any); ok && u == "" {
-				u = stringValue(raw, "url", "data", "source")
+				srcType, _ := raw["type"].(string)
+				if srcType == "base64" {
+					data, _ := raw["data"].(string)
+					media, _ := raw["media_type"].(string)
+					if data != "" {
+						if strings.HasPrefix(data, "data:") {
+							u = data
+						} else {
+							if media == "" {
+								media = "application/octet-stream"
+							}
+							u = "data:" + media + ";base64," + data
+						}
+					}
+				} else {
+					u = stringValue(raw, "url", "data", "source")
+				}
 			}
 			if u != "" {
 				files = append(files, chathub.Attachment{Type: "image", URL: u, MimeType: "image/*"})

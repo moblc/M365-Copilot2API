@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"m365-copilot2api/internal/chathub"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -45,10 +46,61 @@ type rejectedToolCall struct {
 	Reason string
 }
 
+// coerceStringForSchema converts a stringified scalar or JSON literal (produced
+// by header: value fenced templates or LLM stringification) into the non-string
+// type declared in the property's JSON schema. It never converts non-strings
+// into strings, preserving strict type validation for string fields.
+func coerceStringForSchema(raw string, propSchema map[string]any) (any, bool) {
+	types := schemaPrimaryTypes(propSchema)
+	if len(types) == 0 {
+		return nil, false
+	}
+	for _, t := range types {
+		if t == "string" {
+			return nil, false
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if schemaAllowsNull(propSchema) && (trimmed == "" || strings.EqualFold(trimmed, "null") || strings.EqualFold(trimmed, "none")) {
+		return nil, true
+	}
+	for _, t := range types {
+		switch t {
+		case "boolean":
+			if strings.EqualFold(trimmed, "true") {
+				return true, true
+			}
+			if strings.EqualFold(trimmed, "false") {
+				return false, true
+			}
+		case "integer":
+			if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				return float64(i), true
+			}
+		case "number":
+			if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+				return f, true
+			}
+		case "array":
+			var arr []any
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				return arr, true
+			}
+		case "object":
+			var obj map[string]any
+			if json.Unmarshal([]byte(trimmed), &obj) == nil {
+				return obj, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // normalizeToolArgsForSchema maps common synonymous command/patch argument keys
 // (e.g. "command"/"cmd"/"patch" -> "input") when a tool's schema requires one
-// specific key, and strips undeclared nil/extra keys when additionalProperties
-// is false so valid tool calls are not discarded over minor key-name mismatches.
+// specific key, coerces stringified scalars/JSON from fenced templates, fills
+// defaults/nullable required fields (OpenAI strict mode / Pydantic / Zod), and
+// strips undeclared keys when additionalProperties is false.
 func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 	if args == nil || fn == nil {
 		return false
@@ -69,6 +121,10 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 		{"old_string", "old_str", "old", "search", "target"},
 		{"new_string", "new_str", "new", "replace", "replacement"},
 		{"skill", "skill_name", "name"},
+		{"query", "q", "search_query", "keyword", "keywords"},
+		{"pattern", "regex", "regexp", "glob"},
+		{"url", "uri", "link", "href"},
+		{"workdir", "cwd", "working_directory", "directory", "dir"},
 	}
 	for _, group := range aliasGroups {
 		var targetKey string
@@ -98,18 +154,68 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 			}
 		}
 	}
-	// Fill non-semantic required metadata fields (such as "description" on
-	// Bash/shell tools) when the primary action argument is present, so a valid
-	// command call is not discarded over an omitted description.
+	requiredSet := map[string]bool{}
 	if reqList, ok := params["required"].([]any); ok {
 		for _, rawReq := range reqList {
-			reqKey, _ := rawReq.(string)
-			if strings.EqualFold(reqKey, "description") {
-				if _, exists := args[reqKey]; !exists && len(args) > 0 {
-					args[reqKey] = "Execute tool action"
-					changed = true
-				}
+			if reqKey, _ := rawReq.(string); reqKey != "" {
+				requiredSet[reqKey] = true
 			}
+		}
+	}
+	// Strip null values passed for optional non-nullable properties (e.g.
+	// {"offset": null} on an optional integer parameter), and coerce stringified
+	// non-string values produced by fenced header: value templates.
+	for k, val := range args {
+		propSchema, declared := props[k].(map[string]any)
+		if val == nil {
+			if !declared || (!requiredSet[k] && !schemaAllowsNull(propSchema)) {
+				delete(args, k)
+				changed = true
+			}
+			continue
+		}
+		if !declared {
+			continue
+		}
+		if s, isStr := val.(string); isStr {
+			if coerced, ok := coerceStringForSchema(s, propSchema); ok {
+				if coerced == nil && !requiredSet[k] && !schemaAllowsNull(propSchema) {
+					delete(args, k)
+				} else {
+					args[k] = coerced
+				}
+				changed = true
+				continue
+			}
+		}
+		if subObj, isMap := val.(map[string]any); isMap {
+			if normalizeToolArgsForSchema(subObj, map[string]any{"parameters": propSchema}) {
+				args[k] = subObj
+				changed = true
+			}
+		}
+	}
+	// Fill defaults, nullable strict-mode fields, and non-semantic metadata
+	// fields (such as "description" on Bash/shell tools) when omitted by the model.
+	for reqKey := range requiredSet {
+		if _, exists := args[reqKey]; exists {
+			continue
+		}
+		if propSchema, ok := props[reqKey].(map[string]any); ok {
+			if defVal, hasDef := propSchema["default"]; hasDef {
+				args[reqKey] = defVal
+				changed = true
+				continue
+			}
+			if schemaAllowsNull(propSchema) {
+				args[reqKey] = nil
+				changed = true
+				continue
+			}
+		}
+		if strings.EqualFold(reqKey, "description") && len(args) > 0 {
+			args[reqKey] = "Execute tool action"
+			changed = true
 		}
 	}
 	if ap, ok := params["additionalProperties"].(bool); ok && !ap {

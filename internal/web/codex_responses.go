@@ -17,6 +17,10 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 	sanitizePublicAssistantMessage(msg, model)
 	var output []any
 	if calls, ok := msg["tool_calls"].([]any); ok {
+		if intro, ok := msg["content"].(string); ok && intro != "" {
+			messageID := "msg_" + uuid.NewString()
+			output = append(output, map[string]any{"type": "message", "id": messageID, "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": intro, "annotations": []any{}}}})
+		}
 		for _, raw := range calls {
 			tc, _ := raw.(map[string]any)
 			fn, _ := tc["function"].(map[string]any)

@@ -30,8 +30,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	explicitAccount := strings.TrimSpace(body.AccountID) != ""
-	if body.SessionKey != "" {
-		if v, ok := s.sessions.get(body.SessionKey); ok {
+	sessionKey := scopedSessionKey(r, body.SessionKey)
+	if sessionKey != "" {
+		if v, ok := s.sessions.get(sessionKey); ok {
 			body.AccountID = firstNonEmpty(body.AccountID, v.AccountID)
 			body.ConversationID = firstNonEmpty(body.ConversationID, v.ConversationID)
 			body.SessionID = firstNonEmpty(body.SessionID, v.SessionID)
@@ -68,7 +69,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 		Text: text, Tone: body.Tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments,
 		LicenseType: streamSettings.LicenseType, Scenario: streamSettings.Scenario,
 		ConversationSignature: body.ConversationSignature, PreviousMessages: body.PreviousMessages, ConnectedFederatedIDs: body.ConnectedFederatedIDs,
-		FeatureFlags: s.featureFlags(),
+		FeatureFlags: s.featureFlags(), DisableMemory: !streamSettings.EnableMemoryV2,
 	})
 	if err != nil {
 		if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
@@ -80,8 +81,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	s.accountPool.MarkSuccess(acc.ID)
 	s.applyResultMetering(acc.ID, res)
-	if body.SessionKey != "" {
-		s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: text})
+	if sessionKey != "" {
+		s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: text})
+	} else if s.implicitSessionReuseDisabled() && body.ConversationID == "" && body.SessionID == "" {
+		s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
 	}
 	res.Text = sanitizePublicAssistantText(res.Text)
 	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)

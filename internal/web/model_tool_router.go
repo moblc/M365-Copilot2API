@@ -44,6 +44,7 @@ User request and evidence:
 
 func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {
 	text = strings.TrimSpace(text)
+	allowed := allowedToolNames(tools)
 	// Try the natural language format first: CALL_TOOL: name({...}) on any line.
 	var callToolOut []detectedToolCall
 	for _, rawLine := range strings.Split(text, "\n") {
@@ -59,7 +60,11 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 		start := strings.Index(rest, "(")
 		end := strings.LastIndex(rest, ")")
 		if start > 0 && end > start {
-			name := strings.TrimSpace(rest[:start])
+			rawName := strings.TrimSpace(rest[:start])
+			name, ok := resolveDeclaredToolName(rawName, allowed)
+			if !ok {
+				name = rawName
+			}
 			argsStr := strings.TrimSpace(rest[start+1 : end])
 			if argsStr == "" {
 				argsStr = "{}"
@@ -67,9 +72,12 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 			var args map[string]any
 			if json.Unmarshal([]byte(argsStr), &args) == nil && toolChoiceAllows(choice, name) {
 				fn := toolFunction(name, tools)
-				if fn != nil && schemaValid(args, fn) == nil {
-					b, _ := json.Marshal(args)
-					callToolOut = append(callToolOut, detectedToolCall{ID: callID(name, string(b), len(callToolOut)), Type: toolType(name, tools), Name: name, Arguments: b})
+				if fn != nil {
+					normalizeToolArgsForSchema(args, fn)
+					if schemaValid(args, fn) == nil {
+						b, _ := json.Marshal(args)
+						callToolOut = append(callToolOut, detectedToolCall{ID: callID(name, string(b), len(callToolOut)), Type: toolType(name, tools), Name: name, Arguments: b})
+					}
 				}
 			}
 		}
@@ -120,12 +128,23 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 	}
 	out := make([]detectedToolCall, 0, len(envelope.Calls))
 	for i, c := range envelope.Calls {
-		fn := toolFunction(c.Name, tools)
-		if fn == nil || c.Arguments == nil || !toolChoiceAllows(choice, c.Name) || schemaValid(c.Arguments, fn) != nil {
+		name, ok := resolveDeclaredToolName(c.Name, allowed)
+		if !ok {
+			name = c.Name
+		}
+		fn := toolFunction(name, tools)
+		args := c.Arguments
+		if args == nil {
+			args = map[string]any{}
+		}
+		if fn != nil {
+			normalizeToolArgsForSchema(args, fn)
+		}
+		if fn == nil || !toolChoiceAllows(choice, name) || schemaValid(args, fn) != nil {
 			continue
 		}
-		b, _ := json.Marshal(c.Arguments)
-		out = append(out, detectedToolCall{ID: callID(c.Name, string(b), i), Type: toolType(c.Name, tools), Name: c.Name, Arguments: b})
+		b, _ := json.Marshal(args)
+		out = append(out, detectedToolCall{ID: callID(name, string(b), i), Type: toolType(name, tools), Name: name, Arguments: b})
 	}
 	return out, true
 }

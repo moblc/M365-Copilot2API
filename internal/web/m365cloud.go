@@ -7,10 +7,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"m365-copilot2api/internal/auth"
 )
 
 type M365CloudClient struct {
@@ -24,11 +27,21 @@ type M365CloudClient struct {
 }
 
 func NewM365CloudClient(clientID, tenantID, refreshToken string) *M365CloudClient {
+	return NewM365CloudClientWithHTTP(clientID, tenantID, refreshToken, nil)
+}
+
+func NewM365CloudClientWithHTTP(clientID, tenantID, refreshToken string, httpClient *http.Client) *M365CloudClient {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		tenantID = "common"
+	}
 	return &M365CloudClient{
 		clientID:     clientID,
 		tenantID:     tenantID,
 		refreshToken: refreshToken,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		httpClient:   httpClient,
 	}
 }
 
@@ -310,6 +323,92 @@ func InitM365CloudClient(clientID, tenantID, refreshToken string) {
 
 func GetM365CloudClient() *M365CloudClient {
 	return m365CloudClient
+}
+
+type cloudClientEntry struct {
+	clientID string
+	tid      string
+	proxyURL string
+	client   *M365CloudClient
+}
+
+// cloudClientForAccount returns a per-account M365CloudClient (honoring the
+// account's BoundProxy / global outbound proxy and rotated RefreshToken) so
+// multi-account pools delete transient and expired cloud conversations from the
+// exact M365 account that created them rather than only accounts[0].
+func (s *Server) cloudClientForAccount(accountID string) *M365CloudClient {
+	if s == nil {
+		return m365CloudClient
+	}
+	if accountID != "" && s.tokens != nil {
+		if acc, ok := s.tokens.Get(accountID); ok && strings.TrimSpace(acc.RefreshToken) != "" {
+			tid := strings.TrimSpace(acc.TID)
+			if tid == "" {
+				_, tid = extractOIDTID(acc.AccessToken)
+			}
+			if tid == "" {
+				tid = "common"
+			}
+			clientID := strings.TrimSpace(os.Getenv("M365_CLIENT_ID"))
+			if clientID == "" {
+				clientID = strings.TrimSpace(acc.ClientID)
+			}
+			if clientID == "" {
+				clientID = auth.DefaultClientID
+			}
+			if v, ok := s.cloudClients.Load(acc.ID); ok {
+				entry := v.(*cloudClientEntry)
+				if entry.clientID == clientID && entry.tid == tid && entry.proxyURL == acc.BoundProxy {
+					entry.client.updateRefreshToken(acc.RefreshToken)
+					return entry.client
+				}
+			}
+			hc := &http.Client{Timeout: 30 * time.Second}
+			if ac := s.accountClient(acc.ID); ac != nil && ac.HTTPClient != nil && ac.HTTPClient.Transport != nil {
+				hc.Transport = ac.HTTPClient.Transport
+			}
+			cc := NewM365CloudClientWithHTTP(clientID, tid, acc.RefreshToken, hc)
+			s.cloudClients.Store(acc.ID, &cloudClientEntry{
+				clientID: clientID,
+				tid:      tid,
+				proxyURL: acc.BoundProxy,
+				client:   cc,
+			})
+			return cc
+		}
+	}
+	if m365CloudClient != nil {
+		return m365CloudClient
+	}
+	if s.tokens != nil {
+		for _, acc := range s.tokens.List() {
+			if strings.TrimSpace(acc.RefreshToken) != "" {
+				return s.cloudClientForAccount(acc.ID)
+			}
+		}
+	}
+	return nil
+}
+
+// allAccountCloudClients returns a cloud client for every configured M365
+// account that holds a refresh token, falling back to m365CloudClient when no
+// store accounts have refresh tokens.
+func (s *Server) allAccountCloudClients() map[string]*M365CloudClient {
+	out := make(map[string]*M365CloudClient)
+	if s != nil && s.tokens != nil {
+		for _, acc := range s.tokens.List() {
+			if strings.TrimSpace(acc.RefreshToken) == "" {
+				continue
+			}
+			if cc := s.cloudClientForAccount(acc.ID); cc != nil {
+				out[acc.ID] = cc
+			}
+		}
+	}
+	if len(out) == 0 && m365CloudClient != nil {
+		out["default"] = m365CloudClient
+	}
+	return out
 }
 
 // DiscoverTones queries the authenticated M365 web session (RefreshNavPane

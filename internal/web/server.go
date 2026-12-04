@@ -127,18 +127,22 @@ func (s *Server) confirmRateLimitNotice(ctx context.Context, acc auth.AccountTok
 	defer cancel()
 
 	probeSettings := s.settings.get()
-	_, probeErr := s.chatWithAccount(probeCtx, acc.ID, chathub.Account{
+	probeRes, probeErr := s.chatWithAccount(probeCtx, acc.ID, chathub.Account{
 		AccessToken: acc.AccessToken,
 		OID:         acc.OID,
 		TID:         acc.TID,
 	}, chathub.Request{
-		Text:         rateLimitProbePrompt,
-		Tone:         "magic",
-		Started:      true,
-		LicenseType:  probeSettings.LicenseType,
-		Scenario:     probeSettings.Scenario,
-		FeatureFlags: s.featureFlags(),
+		Text:          rateLimitProbePrompt,
+		Tone:          "magic",
+		Started:       true,
+		LicenseType:   probeSettings.LicenseType,
+		Scenario:      probeSettings.Scenario,
+		FeatureFlags:  s.featureFlags(),
+		DisableMemory: true,
 	})
+	if probeRes.ConversationID != "" {
+		s.dropTransientConversationForAccount(acc.ID, probeRes.ConversationID)
+	}
 	if probeErr == nil {
 		return false, nil
 	}
@@ -159,6 +163,7 @@ type Server struct {
 	pkce                 map[string]pendingPKCE
 	chat                 *chathub.Client
 	proxyClients         sync.Map
+	cloudClients         sync.Map
 	sessions             *sessionStore
 	userSessions         *userSessionStore
 	sessionResolver      *sessionResolver
@@ -229,6 +234,7 @@ type RespNode struct {
 	ParentID  string                     `json:"parent_id,omitempty"`
 	Tenant    string                     `json:"tenant,omitempty"`
 	SessionID string                     `json:"session_id,omitempty"`
+	ChainKey  string                     `json:"chain_key,omitempty"`
 }
 
 // respHistory is kept as an alias so older code or tests referencing the old
@@ -315,11 +321,12 @@ func (s *Server) PreheatPool() {
 		if client == nil || client.Pool == nil {
 			continue
 		}
+		disableMem := !cfg.EnableMemoryV2
 		for i := 0; i < 2; i++ {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				cl.Pool.Warm(ctx, chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, cfg.LicenseType, cfg.Scenario)
+				cl.Pool.WarmWithOptions(ctx, chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, cfg.LicenseType, cfg.Scenario, disableMem)
 			}(acc, client)
 		}
 	}
@@ -409,11 +416,12 @@ func (s *Server) keepPoolWarm() {
 			need = budget
 		}
 		budget -= need
+		disableMem := !cfg.EnableMemoryV2
 		for i := 0; i < need; i++ {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				ok := cl.Pool.Warm(ctx, chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, cfg.LicenseType, cfg.Scenario)
+				ok := cl.Pool.WarmWithOptions(ctx, chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, cfg.LicenseType, cfg.Scenario, disableMem)
 				s.noteWarmResult(a.ID, ok)
 			}(acc, s.accountClient(acc.ID))
 		}
@@ -473,7 +481,8 @@ func (s *Server) poolRefillNeed(acc auth.AccountToken) int {
 	if client == nil || client.Pool == nil {
 		return 0
 	}
-	have := client.Pool.Idle(acc.OID, acc.TID)
+	cfg := s.settings.get()
+	have := client.Pool.IdleWithOptions(acc.OID, acc.TID, cfg.LicenseType, cfg.Scenario, !cfg.EnableMemoryV2)
 	want := chathub.MaxPoolPerKey
 	need := want - have
 	if need < 0 {
@@ -565,6 +574,7 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/api/usage/logs", s.adminUsageLogs)
 	m.HandleFunc("/api/plugins", s.plugins)
 	m.HandleFunc("/v1/models", s.openaiModels)
+	m.HandleFunc("/v1/chat", s.openaiChat)
 	m.HandleFunc("/v1/chat/completions", s.openaiChat)
 	m.HandleFunc("/v1/responses", s.responses)
 	m.HandleFunc("/v1/mcp/sse", mcp.HandleSSE)
@@ -1055,10 +1065,10 @@ func (s *Server) checkAccountRateLimit(w http.ResponseWriter, r *http.Request) {
 		scenario, license := effectiveScenarioAndLicense(body.Model, tone, cfg.Scenario, cfg.LicenseType)
 		s.accountPool.MarkCall(account.ID)
 		result, err := s.accountClient(account.ID).Chat(ctx, chathub.Account{AccessToken: fresh.AccessToken, OID: fresh.OID, TID: fresh.TID}, chathub.Request{
-			Text: rateLimitProbePrompt, Tone: tone, Started: true, LicenseType: license, Scenario: scenario, FeatureFlags: s.featureFlags(), DisableCodeInterpreter: true,
+			Text: rateLimitProbePrompt, Tone: tone, Started: true, LicenseType: license, Scenario: scenario, FeatureFlags: s.featureFlags(), DisableMemory: true, DisableCodeInterpreter: true,
 		})
 		if result.ConversationID != "" {
-			s.dropTransientConversation(result.ConversationID)
+			s.dropTransientConversationForAccount(account.ID, result.ConversationID)
 		}
 		return err
 	}
@@ -1841,8 +1851,9 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	explicitAccount := strings.TrimSpace(body.AccountID) != ""
-	if body.SessionKey != "" {
-		if v, ok := s.sessions.get(body.SessionKey); ok {
+	sessionKey := scopedSessionKey(r, body.SessionKey)
+	if sessionKey != "" {
+		if v, ok := s.sessions.get(sessionKey); ok {
 			body.AccountID = firstNonEmpty(body.AccountID, v.AccountID)
 			body.ConversationID = firstNonEmpty(body.ConversationID, v.ConversationID)
 			body.SessionID = firstNonEmpty(body.SessionID, v.SessionID)
@@ -1882,6 +1893,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	chatSettings := s.settings.get()
+	disableMem := !chatSettings.EnableMemoryV2
 	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{
 		AccessToken: acc.AccessToken,
 		OID:         acc.OID,
@@ -1898,6 +1910,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		PreviousMessages:      body.PreviousMessages,
 		ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 		FeatureFlags:          s.featureFlags(),
+		DisableMemory:         disableMem,
 	})
 	if err != nil {
 		originalErr := err
@@ -1928,6 +1941,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					PreviousMessages:      body.PreviousMessages,
 					ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 					FeatureFlags:          s.featureFlags(),
+					DisableMemory:         disableMem,
 				})
 				cancel2()
 				if err2 == nil {
@@ -1986,6 +2000,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					PreviousMessages:      body.PreviousMessages,
 					ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 					FeatureFlags:          s.featureFlags(),
+					DisableMemory:         disableMem,
 				})
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -2031,8 +2046,10 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)
 	res.Text = sanitizePublicAssistantText(res.Text)
 	res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
-	if body.SessionKey != "" {
-		s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: text})
+	if sessionKey != "" {
+		s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: text})
+	} else if s.implicitSessionReuseDisabled() && body.ConversationID == "" && body.SessionID == "" {
+		s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
 	}
 	if res.Throttling != nil {
 		if b, err := json.Marshal(res.Throttling); err == nil {
@@ -2066,17 +2083,25 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// dropTransientConversation 异步删除 router/repair 轮创建的一次性云端对话，
-// 避免每请求都往 M365 对话列表塞一条记录。删除失败不阻塞请求，留给 auto_cleanup 兜底。
+// dropTransientConversation 异步删除 router/repair/无状态轮创建的一次性云端对话，
+// 避免每请求都往 M365 对话列表塞一条记录。按所属账号删除，失败留给 auto_cleanup 兜底。
 func (s *Server) dropTransientConversation(conversationID string) {
-	if conversationID == "" || m365CloudClient == nil {
+	s.dropTransientConversationForAccount("", conversationID)
+}
+
+func (s *Server) dropTransientConversationForAccount(accountID, conversationID string) {
+	if conversationID == "" {
 		return
 	}
-	go func(id string) {
-		if err := m365CloudClient.DeleteConversation(id); err != nil {
-			log.Printf("[transient-conv] delete failed id=%s err=%v", id, err)
+	cc := s.cloudClientForAccount(accountID)
+	if cc == nil {
+		return
+	}
+	go func(c *M365CloudClient, acctID, id string) {
+		if err := c.DeleteConversation(id); err != nil {
+			log.Printf("[transient-conv] delete failed account=%s id=%s err=%v", acctID, id, err)
 		}
-	}(conversationID)
+	}(cc, accountID, conversationID)
 }
 
 func (s *Server) adminModelSync(w http.ResponseWriter, r *http.Request) {
@@ -2137,11 +2162,12 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	testCfg := s.settings.get()
 	testScenario, testLicense := effectiveScenarioAndLicense(b.Model, tone, testCfg.Scenario, testCfg.LicenseType)
 	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{
-		Text:         prompt,
-		Tone:         tone,
-		LicenseType:  testLicense,
-		Scenario:     testScenario,
-		FeatureFlags: s.featureFlags(),
+		Text:          prompt,
+		Tone:          tone,
+		LicenseType:   testLicense,
+		Scenario:      testScenario,
+		FeatureFlags:  s.featureFlags(),
+		DisableMemory: true,
 	})
 	ms := time.Since(start).Milliseconds()
 	if err != nil {
@@ -2150,7 +2176,7 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	}
 	// The probe has no conversation binding, so M365 created a throwaway
 	// conversation; delete it so model tests do not clutter the account.
-	s.dropTransientConversation(res.ConversationID)
+	s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
 	jsonOut(w, map[string]any{"ok": true, "model": b.Model, "reply": sanitizePublicAssistantTextForModel(res.Text, b.Model), "latency_ms": ms})
 }
 
@@ -2202,6 +2228,7 @@ type oaiReq struct {
 	ConversationID      string               `json:"conversation_id"`
 	SessionID           string               `json:"session_id"`
 	SessionKey          string               `json:"session_key"`
+	PromptCacheKey      string               `json:"prompt_cache_key,omitempty"`
 	ConversationIDC     string               `json:"conversationId,omitempty"`
 	SessionIDC          string               `json:"sessionId,omitempty"`
 	Attachments         []chathub.Attachment `json:"attachments,omitempty"`
@@ -2216,7 +2243,9 @@ type oaiReq struct {
 }
 
 type oaiMetadata struct {
-	CopilotTempSession bool `json:"copilot_temp_session"`
+	CopilotTempSession bool   `json:"copilot_temp_session"`
+	UserID             string `json:"user_id,omitempty"`
+	SessionID          string `json:"session_id,omitempty"`
 }
 
 func (r *oaiReq) shouldSendStreamUsage() bool {
@@ -2325,7 +2354,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			req.ToolChoice = body.ToolChoice
 		}
 	}
-	if len(body.Tools) > 0 {
+	if mcpServerURL != "" && len(body.Tools) > 0 {
 		mcpTools := make([]mcp.Tool, 0, len(body.Tools))
 		for _, t := range body.Tools {
 			var f struct {
@@ -2476,9 +2505,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// session_key is namespaced per API key so two callers that pick the same
-	// key can never resume each other's upstream conversation.
-	sessionKey := scopedSessionKey(r, body.SessionKey)
+	if strings.TrimSpace(body.User) == "" && body.Metadata != nil && strings.TrimSpace(body.Metadata.UserID) != "" {
+		body.User = strings.TrimSpace(body.Metadata.UserID)
+	}
+	// session_key is namespaced per API key and user so two callers that pick the
+	// same key can never resume each other's upstream conversation.
+	sessionKey := scopedSessionKeyWithUser(r, body.User, body.SessionKey)
 	if sessionKey != "" {
 		if v, ok := s.sessions.get(sessionKey); ok {
 			body.AccountID = firstNonEmpty(body.AccountID, v.AccountID)
@@ -2491,24 +2523,64 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// resuming "the user's last conversation" poured unrelated chats into a
 	// single upstream conversation. Continuation is decided only by the
 	// content-keyed session resolver below; `user` merely narrows its matches.
-	tempSession := body.Metadata != nil && body.Metadata.CopilotTempSession
+	headerTemp := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Copilot-Temp-Session")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Copilot-Temp-Session")), "true")
+	tempSession := (body.Metadata != nil && body.Metadata.CopilotTempSession) || headerTemp
+	// Always isolate cross-conversation M365 account memory/insights by default
+	// unless the admin explicitly opted into EnableMemoryV2 on a non-temp session.
+	disableMemory := tempSession || !s.settings.get().EnableMemoryV2
+	clientExplicitAlias := effectiveExplicitID(r, &body)
 	if tempSession {
 		body.ConversationID = ""
 		body.SessionID = ""
+		clientExplicitAlias = ""
 		log.Printf("[temp-session] copilot_temp_session=true, clearing conversation/session for one-shot request")
 	}
+	statelessImplicit := !tempSession && s.implicitSessionReuseDisabled() && clientExplicitAlias == "" && sessionKey == ""
+	ephemeralTurn := tempSession || statelessImplicit
 	answerPrompt := prompt
 	fullAttachments := body.Attachments
 	resolvedConversationID := ""
-	if body.ConversationID == "" && len(body.Messages) > 0 && (body.Metadata == nil || !body.Metadata.CopilotTempSession) {
-		resolved := s.sessionResolver.Resolve(r, &body)
-		if !resolved.IsNew && resolved.AccountID != "" && !s.accountUsable(resolved.AccountID) {
+	releaseSessionLease := func(bool) {}
+	sessionCommitted := false
+	defer func() {
+		releaseSessionLease(sessionCommitted)
+	}()
+	abortSessionLease := func() {
+		releaseSessionLease(false)
+		releaseSessionLease = func(bool) {}
+	}
+	if !ephemeralTurn && len(body.Messages) > 0 && s.sessionResolver != nil {
+		resolved, release := s.sessionResolver.ResolveAndClaim(r, &body)
+		if resolved.IsNew {
+			release(true)
+			// Never pass unverified client-supplied conversation_id/session_id
+			// strings directly to M365: allocate a fresh gateway UUID instead.
+			body.ConversationID = ""
+			body.SessionID = ""
+		} else if resolved.AccountID != "" && !s.accountUsable(resolved.AccountID) {
 			// The matched session is pinned to an account that is no longer
-			// usable. Ignore the match so routing picks a healthy account; the
-			// stored conversation belongs to the dead account and must not be
-			// reused.
+			// usable; drop the dead binding and start fresh on a healthy account.
 			log.Printf("[session-resolver] matched account %q unavailable; ignoring match", resolved.AccountID)
-		} else if !resolved.IsNew {
+			release(false)
+			body.ConversationID = ""
+			body.SessionID = ""
+		} else if resolved.HistoryLen >= len(body.Messages) && resolved.MatchedBy != "owned_conversation" && resolved.MatchedBy != "owned_session" {
+			// Exact-length replay (0 incremental messages beyond stored history):
+			// start a fresh upstream conversation instead of duplicating the last
+			// turn inside the existing cloud conversation.
+			release(true)
+			body.ConversationID = ""
+			body.SessionID = ""
+		} else if strings.HasPrefix(resolved.MatchedBy, "context_prefix_") && body.User == "" && clientExplicitAlias == "" && sessionKey == "" && nonSystemContentRunes(body.Messages[:resolved.HistoryLen]) < 64 {
+			// Anonymous requests without user/session headers behind a shared
+			// relay (such as NewAPI/OneAPI) or NAT must not attach onto short
+			// generic openings (e.g. "你好"/"hi"/starter prompts).
+			release(true)
+			body.ConversationID = ""
+			body.SessionID = ""
+		} else {
+			releaseSessionLease = release
 			resolvedConversationID = resolved.ConversationID
 			body.ConversationID = resolved.ConversationID
 			body.SessionID = resolved.SessionID
@@ -2523,11 +2595,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	} else {
+		body.ConversationID = ""
+		body.SessionID = ""
 	}
-	if body.AccountID == "" && s.contextAffinity != nil {
+	if body.AccountID == "" && s.contextAffinity != nil && !tempSession {
 		if affID, ok := s.contextAffinity.Resolve(s, r, &body); ok && affID != "" {
 			body.AccountID = affID
-			log.Printf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), r.Header.Get(sessionHeaderName))
+			log.Printf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), explicitSessionHeader(r))
 		}
 	}
 	accountID := body.AccountID
@@ -2536,6 +2611,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// with the full prompt, not the incremental slice that was prepared for the
 	// dead account's conversation.
 	rerouteSticky := func() {
+		abortSessionLease()
 		// Only drop the binding when the account is genuinely unusable; a
 		// transient resolve failure must not wipe the conversation ownership.
 		if !s.accountUsable(accountID) {
@@ -2545,6 +2621,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		body.AccountID = ""
 		body.ConversationID = ""
 		body.SessionID = ""
+		resolvedConversationID = ""
 		answerPrompt = prompt
 		body.Attachments = fullAttachments
 	}
@@ -2632,7 +2709,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
 	localeInfo := parseLocaleFromHeaders(r)
-	fullAnswerPrompt := buildAnswerRequest(prompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, tempSession).Text
+	fullAnswerPrompt := buildAnswerRequest(prompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, disableMemory).Text
 	// The stream is opened by the actual response path below. Do not emit a
 	// tool preamble here: a request may contain tools in its schema while still
 	// being an ordinary text question.
@@ -2642,7 +2719,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// inline and captured by fenceStream + fencedToolCalls without a 1–2 minute
 	// blocking pre-flight turn.
 	if body.Stream {
-		answerReq := buildAnswerRequest(answerPrompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(answerPrompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, disableMemory)
 		if len(body.Tools) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 			answerReq.Tools = body.Tools
 			answerReq.ToolChoice = body.ToolChoice
@@ -2680,6 +2757,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 		var text strings.Builder
+		var emittedAssistantText strings.Builder
 		var pending strings.Builder
 		var streamedTools []detectedToolCall
 		first := true
@@ -2695,6 +2773,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
+			emittedAssistantText.WriteString(part)
 			delta := map[string]any{"content": part}
 			if first {
 				delta["role"] = "assistant"
@@ -2752,6 +2831,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+			abortSessionLease()
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
@@ -2823,6 +2903,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
+			abortSessionLease()
 			originalErr := err
 			next, nerr := s.nextHealthyAccount(acc.ID)
 			if nerr == nil {
@@ -2942,7 +3023,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// to exactly one of the tools the client actually declared.
 			repairPrompt := modelToolRouterPrompt(prompt+"\n"+activeLedger.RouterContext(), toolMaps, body.ToolChoice) +
 				"\nREPAIR RULE: The previous response did not produce a valid caller tool call. Select a tool from the declared list that satisfies tool_choice. These tools execute on the caller, not in the cloud sandbox. Return a CALL_TOOL: line, not a statement about tool availability."
-			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: repairPrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: repairPrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
+			if repairRes.ConversationID != "" && repairRes.ConversationID != res.ConversationID {
+				s.dropTransientConversationForAccount(acc.ID, repairRes.ConversationID)
+			}
 			if repairErr == nil {
 				repaired, parsed := parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 				if parsed {
@@ -2979,14 +3063,18 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				calls = calls[:1]
 			}
 			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult)
-			if body.User != "" && res.ConversationID != "" {
-				s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
+			if ephemeralTurn {
+				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+			} else {
+				assistantMsg := oaiMsg{
+					Role:             "assistant",
+					Content:          emittedAssistantText.String(),
+					ToolCalls:        detectedCallsToOAIMap(calls),
+					ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+				}
+				s.commitSessionTurn(acc, &body, r, res, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, answerPrompt, startedAt)
+				sessionCommitted = true
 			}
-			s.bindConversation(acc, &body, r, res, answerPrompt, startedAt)
-			if sessionKey != "" {
-				s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
-			}
-			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
 			return
 		}
 		if err := emitText(pending.String()); err != nil {
@@ -2994,6 +3082,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if flushed := identityFilter.Flush(); flushed != "" {
+			emittedAssistantText.WriteString(flushed)
 			delta := map[string]any{"content": flushed}
 			if first {
 				delta["role"] = "assistant"
@@ -3017,17 +3106,25 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if res.Timestamps.RequestSent != "" {
 			_ = sw.raw(": m365-metrics " + mustJSON(res.Timestamps) + "\n\n")
 		}
-		if body.User != "" && res.ConversationID != "" {
-			s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
+		if ephemeralTurn {
+			s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+		} else {
+			storedText := emittedAssistantText.String()
+			if strings.TrimSpace(storedText) == "" {
+				storedText, _ = chathub.StripCitationMarkers(res.Text, res.References)
+				storedText = sanitizePublicAssistantTextForModel(storedText, body.Model)
+			}
+			assistantMsg := oaiMsg{
+				Role:             "assistant",
+				Content:          storedText,
+				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+			}
+			s.commitSessionTurn(acc, &body, r, res, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, answerPrompt, startedAt)
+			sessionCommitted = true
 		}
-		s.bindConversation(acc, &body, r, res, answerPrompt, startedAt)
-		if sessionKey != "" {
-			s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
-		}
-		s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
 		return
 	}
-	answerReq := buildAnswerRequest(answerPrompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(answerPrompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, disableMemory)
 	if len(body.Tools) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		answerReq.Tools = body.Tools
 		answerReq.ToolChoice = body.ToolChoice
@@ -3250,6 +3347,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+			abortSessionLease()
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
@@ -3293,6 +3391,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
+			abortSessionLease()
 			originalErr := err
 			next, nerr := s.nextHealthyAccount(acc.ID)
 			if nerr == nil {
@@ -3342,54 +3441,61 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	s.accountPool.MarkSuccess(acc.ID)
 	s.applyResultMetering(acc.ID, res)
 	if body.Stream {
-		if !tempSession && body.User != "" && res.ConversationID != "" {
-			s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
-		}
-		s.bindConversation(acc, &body, r, res, prompt, startedAt)
-		if !tempSession {
-			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
+		if ephemeralTurn {
+			s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+		} else {
+			assistantMsg := oaiMsg{
+				Role:             "assistant",
+				Content:          sanitizePublicAssistantTextForModel(res.Text, body.Model),
+				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+			}
+			s.commitSessionTurn(acc, &body, r, res, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, prompt, startedAt)
+			sessionCommitted = true
 		}
 		return
 	}
 
-	if sessionKey != "" {
-		s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
-	}
-	if !tempSession && body.User != "" && res.ConversationID != "" {
-		s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
-		log.Printf("[user-session] put user=%s conversation=%s session=%s", body.User, res.ConversationID, res.SessionID)
-	}
-	if res.ConversationID != "" {
-		s.bindConversation(acc, &body, r, res, prompt, startedAt)
-		if !tempSession {
-			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
-		}
-	}
-	if res.ConversationID != "" {
-		resolved := s.sessionResolver.Resolve(r, &body)
-		if !resolved.IsNew {
-			w.Header().Set(sessionHeaderName, resolved.SessionID)
-		}
-	}
 	model := body.Model
 	if model == "" {
 		model = "m365-copilot"
 	}
 	id := "chatcmpl-" + uuid.NewString()
+	commitNonStream := func(finalRes chathub.Result, assistantMsg oaiMsg) {
+		if ephemeralTurn {
+			s.dropTransientConversationForAccount(acc.ID, finalRes.ConversationID)
+			return
+		}
+		if boundSessID := s.commitSessionTurn(acc, &body, r, finalRes, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, prompt, startedAt); boundSessID != "" {
+			w.Header().Set(sessionHeaderName, boundSessID)
+		}
+		sessionCommitted = true
+	}
 	if len(toolMaps) > 0 && isToolRefusal(res.Text) {
 		log.Printf("[tool-eject] model refused tools, retrying with correction")
 		correction := "Your previous response incorrectly denied that caller tools are available. They are real, active, and callable on the caller's Windows machine. Call the appropriate tool now. Do not explain tool availability.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
 		if err2 == nil && !isToolRefusal(res2.Text) {
+			if res.ConversationID != "" && res.ConversationID != res2.ConversationID {
+				abortSessionLease()
+				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+			}
 			res = res2
+		} else if res2.ConversationID != "" {
+			s.dropTransientConversationForAccount(acc.ID, res2.ConversationID)
 		}
 	}
 	if len(toolMaps) > 0 && isSandboxHallucination(res.Text) {
 		log.Printf("[sandbox-eject] model used code interpreter/sandbox, retrying with explicit tool instruction")
 		correction := "CRITICAL: You must NOT use any built-in code interpreter, Python sandbox, or cloud execution environment. The caller has provided a bash tool that runs Windows PowerShell 5.1 on their local machine — use it to execute any commands or code. Do NOT say you cannot run code. Do NOT say you only have a Linux container. Do NOT say you have no Windows execution channel. You DO have a bash tool that runs on Windows. Call the bash tool NOW with the appropriate PowerShell command.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
 		if err2 == nil && !isSandboxHallucination(res2.Text) {
+			if res.ConversationID != "" && res.ConversationID != res2.ConversationID {
+				abortSessionLease()
+				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+			}
 			res = res2
+		} else if res2.ConversationID != "" {
+			s.dropTransientConversationForAccount(acc.ID, res2.ConversationID)
 		}
 	}
 	invalidDetectedTool := false
@@ -3407,6 +3513,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
+			commitNonStream(res, oaiMsg{
+				Role:             "assistant",
+				Content:          "",
+				ToolCalls:        detectedCallsToOAIMap(calls),
+				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+			})
 			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
 			return
 		}
@@ -3419,6 +3531,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
+			commitNonStream(res, oaiMsg{
+				Role:             "assistant",
+				Content:          "",
+				ToolCalls:        detectedCallsToOAIMap(calls),
+				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+			})
 			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
 			return
 		}
@@ -3429,11 +3547,17 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// legitimate "no tool" decision and never triggers a second model call.
 	if (invalidDetectedTool || toolChoiceRequiresCall(body.ToolChoice)) && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPrompt(prompt+"\n"+activeLedger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
+		if routeRes.ConversationID != "" && routeRes.ConversationID != res.ConversationID {
+			s.dropTransientConversationForAccount(acc.ID, routeRes.ConversationID)
+		}
 		if routeErr == nil {
 			calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 			if !parsed {
-				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
+				if repairRes.ConversationID != "" && repairRes.ConversationID != res.ConversationID {
+					s.dropTransientConversationForAccount(acc.ID, repairRes.ConversationID)
+				}
 				if repairErr == nil {
 					calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 				}
@@ -3445,6 +3569,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
 				}
 				calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
+				commitNonStream(res, oaiMsg{
+					Role:             "assistant",
+					Content:          "",
+					ToolCalls:        detectedCallsToOAIMap(calls),
+					ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+				})
 				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, routeRes)
 				return
 			}
@@ -3467,8 +3597,17 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if len(toolMaps) > 0 && !completionEvidenceAllows(res.Text, ledger) {
 		res.Text = "I cannot confirm completion because no matching tool results were returned. No external action has been verified."
 	}
+	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)
 	res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
 	res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
+	if responseFormat != nil && (responseFormat.Type == "json_object" || responseFormat.Type == "json_schema") {
+		res.Text = normalizeJSONText(res.Text)
+	}
+	commitNonStream(res, oaiMsg{
+		Role:             "assistant",
+		Content:          res.Text,
+		ReasoningContent: res.Reasoning,
+	})
 	log.Printf("[debug] res.Text bytes=%d content=%q", len(res.Text), res.Text)
 	created := time.Now().Unix()
 
@@ -3528,9 +3667,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if responseFormat != nil && (responseFormat.Type == "json_object" || responseFormat.Type == "json_schema") {
-		res.Text = normalizeJSONText(res.Text)
-	}
 	content := any(res.Text)
 	if len(res.Images) > 0 {
 		parts := []any{map[string]any{"type": "text", "text": res.Text}}
@@ -3657,37 +3793,121 @@ const sessionHeaderName = "X-M365-Session-Id"
 // scopedSessionKey namespaces a client-chosen session_key by the caller's API
 // key. Requests without an API key (the admin console) keep the raw key.
 func scopedSessionKey(r *http.Request, key string) string {
+	return scopedSessionKeyWithUser(r, "", key)
+}
+
+func scopedSessionKeyWithUser(r *http.Request, user, key string) string {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return ""
 	}
-	if tenant := tenantFromRequest(r); tenant != "" {
+	tenant := tenantFromRequest(r)
+	user = strings.TrimSpace(user)
+	if tenant != "" {
+		if user != "" {
+			return "k:" + tenant + "\x00" + user + ":" + key
+		}
 		return "k:" + tenant + ":" + key
 	}
+	if user != "" {
+		return "u:" + user + ":" + key
+	}
 	return key
+}
+
+func (s *Server) implicitSessionReuseDisabled() bool {
+	if implicitSessionReuseDisabled() {
+		return true
+	}
+	if s != nil && s.settings != nil {
+		return s.settings.get().DisableImplicitSessionReuse
+	}
+	return false
+}
+
+func implicitSessionReuseDisabled() bool {
+	v := strings.TrimSpace(os.Getenv("M365_DISABLE_IMPLICIT_SESSION_REUSE"))
+	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+func nonSystemContentRunes(msgs []oaiMsg) int {
+	total := 0
+	for _, m := range msgs {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
+			continue
+		}
+		total += len([]rune(strings.TrimSpace(contentToString(m.Content))))
+	}
+	return total
+}
+
+func detectedCallsToOAIMap(calls []detectedToolCall) []map[string]any {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(calls))
+	for _, c := range calls {
+		typ := c.Type
+		if typ == "" {
+			typ = "function"
+		}
+		out = append(out, map[string]any{
+			"id":   c.ID,
+			"type": typ,
+			"function": map[string]any{
+				"name":      c.Name,
+				"arguments": string(c.Arguments),
+			},
+		})
+	}
+	return out
+}
+
+func (s *Server) commitSessionTurn(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, assistantMsg oaiMsg, explicitAlias, sessionKey, convCacheModel, tone, prompt string, startedAt time.Time) string {
+	if res.ConversationID == "" {
+		return ""
+	}
+	if body.User != "" && s.userSessions != nil {
+		s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
+	}
+	if sessionKey != "" && s.sessions != nil {
+		s.sessions.upsert(conversation{ID: sessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
+	}
+	boundSessID := s.bindConversationMsg(acc, body, r, res, assistantMsg, explicitAlias, prompt, startedAt)
+	s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, false)
+	return boundSessID
 }
 
 // bindConversation 在请求完成后登记会话解析器索引与缓存统计，流式与非流式
 // 路径共用。会话为内容键，云端的对话由 auto_cleanup 按 2h 闲置窗口回收，
 // 这里不再做"用完即删"，否则复用永远不可能命中。
 func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, prompt string, startedAt time.Time) {
-	if res.ConversationID == "" {
-		return
-	}
-	historyBody := *body
-	historyBody.Messages = append(cloneMessages(body.Messages), oaiMsg{
+	s.bindConversationMsg(acc, body, r, res, oaiMsg{
 		Role:             "assistant",
 		Content:          res.Text,
 		ReasoningContent: res.Reasoning,
-	})
-	s.sessionResolver.Bind(res.SessionID, res.ConversationID, acc.ID, &historyBody, "", r)
+	}, "", prompt, startedAt)
+}
+
+func (s *Server) bindConversationMsg(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, assistantMsg oaiMsg, explicitAlias, prompt string, startedAt time.Time) string {
+	if res.ConversationID == "" {
+		return ""
+	}
+	historyBody := *body
+	historyBody.Messages = append(cloneMessages(body.Messages), assistantMsg)
+	if s.sessionResolver != nil {
+		s.sessionResolver.BindExplicit(res.SessionID, res.ConversationID, acc.ID, explicitAlias, &historyBody, "", r)
+	}
 	if s.contextAffinity != nil {
 		s.contextAffinity.BindConversation(acc.ID, res.ConversationID, res.SessionID, &historyBody, r)
 	}
-	s.conversationManager.Record(res.ConversationID, acc.ID, prompt)
-	if s.conversationManager.ShouldCleanup() {
-		if cleaned := s.conversationManager.Cleanup(); len(cleaned) > 0 {
-			log.Printf("[conversation-manager] auto-cleaned %d conversations", len(cleaned))
+	if s.conversationManager != nil {
+		s.conversationManager.Record(res.ConversationID, acc.ID, prompt)
+		if s.conversationManager.ShouldCleanup() {
+			if cleaned := s.conversationManager.Cleanup(); len(cleaned) > 0 {
+				log.Printf("[conversation-manager] auto-cleaned %d conversations", len(cleaned))
+			}
 		}
 	}
 
@@ -3701,32 +3921,40 @@ func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.R
 		historyTokens += EstimateTokens(contentToString(msg.Content))
 	}
 	newTokens := EstimateTokens(prompt)
-	sessions := s.sessionResolver.ListSessions()
-	cacheStats.RecordRequest(apiKey, historyTokens > 0, newTokens, historyTokens, len(sessions))
-	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: apiKey,
-		AccountEmail: acc.Email,
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/chat/completions",
-		Stream:       body.Stream,
-		InputTokens:  newTokens,
-		OutputTokens: EstimateTokens(res.Text),
-		CacheTokens:  historyTokens,
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
-	})
+	sessCount := 0
+	boundID := res.SessionID
+	if s.sessionResolver != nil {
+		sessions := s.sessionResolver.ListSessions()
+		sessCount = len(sessions)
+		if sess, ok := s.sessionResolver.GetConversation(res.ConversationID); ok && sess.Tenant == tenantFromRequest(r) && sess.UserField == body.User {
+			boundID = publicSessionID(sess)
+		}
+	}
+	cacheStats.RecordRequest(apiKey, historyTokens > 0, newTokens, historyTokens, sessCount)
+	if s.usage != nil {
+		outText := contentToString(assistantMsg.Content)
+		if outText == "" && len(assistantMsg.ToolCalls) > 0 {
+			outText = mustJSON(assistantMsg.ToolCalls)
+		}
+		s.usage.record(UsageRecord{
+			Time:         time.Now(),
+			APIKeyPrefix: apiKey,
+			AccountEmail: acc.Email,
+			Model:        firstNonEmpty(body.Model, "m365-copilot"),
+			Endpoint:     "/v1/chat/completions",
+			Stream:       body.Stream,
+			InputTokens:  newTokens,
+			OutputTokens: EstimateTokens(outText),
+			CacheTokens:  historyTokens,
+			DurationMs:   time.Since(startedAt).Milliseconds(),
+			Status:       200,
+		})
+	}
+	return boundID
 }
 
 func extractAPIKey(r *http.Request) string {
-	key := strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if key != "" {
-		return key
-	}
-	auth := r.Header.Get("Authorization")
-	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		key = strings.TrimSpace(auth[7:])
-	}
+	key := rawAPIKey(r)
 	if len(key) > 8 {
 		return key[:8] + "..."
 	}

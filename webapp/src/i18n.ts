@@ -72,6 +72,7 @@ const dict: Record<string, Partial<Record<Locale, string>>> = {
   "Requests & models": { "zh-CN": "请求与模型", "zh-TW": "請求與模型", ja: "リクエストとモデル", ko: "요청과 모델", es: "Solicitudes y modelos", fr: "Requêtes et modèles", de: "Anfragen & Modelle", "pt-BR": "Solicitações e modelos", ru: "Запросы и модели", ar: "الطلبات والنماذج" },
   "Accounts & limits": { "zh-CN": "账号与限流", "zh-TW": "帳號與限流", ja: "アカウントと制限", ko: "계정과 제한", es: "Cuentas y límites", fr: "Comptes et limites", de: "Konten & Limits", "pt-BR": "Contas e limites", ru: "Аккаунты и лимиты", ar: "الحسابات والحدود" },
   "Feature flags": { "zh-CN": "功能开关", "zh-TW": "功能開關", ja: "機能フラグ", ko: "기능 플래그", es: "Banderas de funciones", fr: "Options", de: "Funktionen", "pt-BR": "Opções", ru: "Функции", ar: "الخصائص" },
+  "Stateless Relay Mode (NewAPI)": { "zh-CN": "无状态中转模式（NewAPI 防串话）", "zh-TW": "無狀態中轉模式（NewAPI 防串話）" },
   "Model mappings": { "zh-CN": "模型映射", "zh-TW": "模型映射", ja: "モデルマッピング", ko: "모델 매핑", es: "Mapeo de modelos", fr: "Mappage de modèles", de: "Modell-Zuordnung", "pt-BR": "Mapeamento de modelos", ru: "Маппинг моделей", ar: "تعيين النماذج" },
   System: { "zh-CN": "系统", "zh-TW": "系統", ja: "システム", ko: "시스템", es: "Sistema", fr: "Système", de: "System", "pt-BR": "Sistema", ru: "Система", ar: "النظام" },
   "Public model": { "zh-CN": "公开模型名", "zh-TW": "公開模型名", ja: "公開モデル名", ko: "공개 모델명", es: "Modelo público", fr: "Modèle public", de: "Öffentliches Modell", "pt-BR": "Modelo público", ru: "Публичная модель", ar: "النموذج العام" },
