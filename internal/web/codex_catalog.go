@@ -121,7 +121,7 @@ func isKnownPublicModel(model string) bool {
 	if _, ok := dynamicToneForModel(id); ok {
 		return true
 	}
-	return false
+	return fallbackExternalModelTone(id) != "magic"
 }
 
 func strictModelMode() bool {

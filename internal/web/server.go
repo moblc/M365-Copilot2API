@@ -1815,6 +1815,30 @@ func modelTone(model string) string {
 		if tone, ok := dynamicToneForModel(model); ok {
 			return tone
 		}
+		return fallbackExternalModelTone(model)
+	}
+}
+
+func fallbackExternalModelTone(model string) string {
+	low := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(low, "claude-"):
+		if strings.Contains(low, "opus") {
+			return "Claude_Opus"
+		}
+		if strings.HasPrefix(low, "claude-sonnet-5") {
+			return "Claude_Sonnet_5"
+		}
+		if strings.Contains(low, "reasoning") || strings.Contains(low, "thinking") || strings.Contains(low, "think-deeper") {
+			return "Claude_Sonnet_Reasoning"
+		}
+		return "Claude_Sonnet"
+	case strings.HasPrefix(low, "gpt-4"):
+		return "Gpt_5_6_Chat"
+	case low == "o1" || low == "o3" || low == "o4-mini" ||
+		strings.HasPrefix(low, "o1-") || strings.HasPrefix(low, "o3-") || strings.HasPrefix(low, "o4-"):
+		return "Gpt_5_6_Reasoning"
+	default:
 		return "magic"
 	}
 }
@@ -2440,6 +2464,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizeLegacyTools(&body)
+	if strings.EqualFold(tone, "magic") && len(body.Tools) > 0 && !strings.EqualFold(fmt.Sprint(body.ToolChoice), "none") {
+		if _, explicitlyMapped := configuredModelTone(body.Model, currentSettings().ModelMappings); !explicitlyMapped {
+			tone = "Gpt_61_Sol_Reasoning"
+		}
+	}
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
 	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
@@ -3017,10 +3046,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		calls, rejected := validateCalls("stream", rawCalls)
 		toolResult := chathub.Result{Text: fullCandidateText}
 		if len(calls) == 0 && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" &&
-			(rejected > 0 || toolChoiceRequiresCall(body.ToolChoice) || isToolRefusal(fullCandidateText)) {
-			// A native ChatHub event can contain a fabricated or empty tool name.
-			// Do not leak it to the local runner: ask the model to remap the intent
-			// to exactly one of the tools the client actually declared.
+			(rejected > 0 || toolChoiceRequiresCall(body.ToolChoice) || isToolRefusal(fullCandidateText) || isSandboxHallucination(fullCandidateText)) {
+			// A native ChatHub event can contain a fabricated or empty tool name, or
+			// the web-chat persona may mistakenly deny local/external access. Ask the
+			// model to remap the intent to one of the tools the client declared.
 			repairPrompt := modelToolRouterPrompt(prompt+"\n"+activeLedger.RouterContext(), toolMaps, body.ToolChoice) +
 				"\nREPAIR RULE: The previous response did not produce a valid caller tool call. Select a tool from the declared list that satisfies tool_choice. These tools execute on the caller, not in the cloud sandbox. Return a CALL_TOOL: line, not a statement about tool availability."
 			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: repairPrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
@@ -3036,7 +3065,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if len(calls) == 0 {
+			if len(calls) == 0 && (toolChoiceRequiresCall(body.ToolChoice) || rejected > 0) {
 				log.Printf("[tool-validation] id=%s stage=stream-repair failed", requestID)
 				if !sw.isCommitted() {
 					writeOpenAIError(w, http.StatusBadGateway, "invalid_tool_call", "model did not select a valid tool after constrained retry")

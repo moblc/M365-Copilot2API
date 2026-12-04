@@ -314,41 +314,39 @@ func callID(name, args string, index int) string {
 	return "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 }
 
+var xmlToolTagPairs = [][2]string{
+	{"<m365-tool-call>", "</m365-tool-call>"},
+	{"<tool_call>", "</tool_call>"},
+	{"<tool_calls>", "</tool_calls>"},
+	{"<function_call>", "</function_call>"},
+}
+
 func extractToolCalls(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {
 	allowed := allowedToolNames(tools)
 	var out []detectedToolCall
-	remaining := text
-	for {
-		start := strings.Index(remaining, "<m365-tool-call>")
-		if start < 0 {
-			break
-		}
-		end := strings.Index(remaining[start:], "</m365-tool-call>")
-		if end < 0 {
-			break
-		}
-		end += start
-		content := remaining[start+len("<m365-tool-call>") : end]
-		remaining = remaining[end+len("</m365-tool-call>"):]
-		var raw any
-		if json.Unmarshal([]byte(content), &raw) != nil {
-			continue
-		}
-		items := []any{raw}
-		if arr, ok := raw.([]any); ok {
-			items = arr
-		}
-		for _, item := range items {
-			m, ok := item.(map[string]any)
-			if !ok {
+	for _, pair := range xmlToolTagPairs {
+		openTag, closeTag := pair[0], pair[1]
+		remaining := text
+		for {
+			start := strings.Index(remaining, openTag)
+			if start < 0 {
+				break
+			}
+			end := strings.Index(remaining[start:], closeTag)
+			if end < 0 {
+				break
+			}
+			end += start
+			content := strings.TrimSpace(remaining[start+len(openTag) : end])
+			remaining = remaining[end+len(closeTag):]
+			if content == "" {
 				continue
 			}
-			n, _ := m["name"].(string)
-			if !allowed[n] || !toolChoiceAllows(choice, n) {
-				continue
+			var raw any
+			_ = json.Unmarshal([]byte(content), &raw)
+			if calls := coerceToolCallValue(raw, content, tools, allowed, choice, len(out)); len(calls) > 0 {
+				out = append(out, calls...)
 			}
-			a, _ := json.Marshal(m["arguments"])
-			out = append(out, detectedToolCall{ID: callID(n, string(a), len(out)), Type: toolType(n, tools), Name: n, Arguments: a})
 		}
 	}
 	return out, len(out) > 0
@@ -375,12 +373,32 @@ var toolRefusalPatterns = []string{
 	"not actually registered",
 	"not actually available",
 	"not available in this session",
+	"cannot directly access your local",
+	"can't directly access your local",
+	"don't have access to your local",
+	"do not have access to your local",
+	"cannot access your local file",
+	"can't access your local file",
+	"cannot execute commands on your",
+	"cannot browse external",
+	"don't have real-time access",
+	"do not have real-time access",
 	"工具不可用",
 	"工具未暴露",
+	"无法直接访问您的本地",
+	"无法直接访问你的本地",
+	"无法访问您的本地",
+	"无法访问你的本地",
+	"无法直接读取本地",
+	"无法直接执行命令",
+	"没有权限访问您的本地",
+	"无法直接查询实时",
+	"无法联网查询实时",
+	"无法获取实时天气",
 }
 
 func isToolRefusal(text string) bool {
-	if len(text) >= 200 {
+	if len(text) >= 1200 || strings.Contains(text, "```") {
 		return false
 	}
 	low := strings.ReplaceAll(strings.ToLower(text), "\u2019", "'")

@@ -112,9 +112,6 @@ func deriveToolTemplate(name, desc string, rawParams json.RawMessage) string {
 			break
 		}
 	}
-	if bodyParam == "" && len(props) == 1 && propSchemaIsString(props[keys[0]]) {
-		bodyParam = keys[0]
-	}
 
 	// Use JSON template when any parameter is structured (array/object), when
 	// there is no body parameter, or when multi-line edit pairs (old_string +
@@ -159,6 +156,26 @@ func deriveToolTemplate(name, desc string, rawParams json.RawMessage) string {
 	return fmt.Sprintf("%s\n```%s\n%s\n```", header, name, strings.Join(lines, "\n"))
 }
 
+func toolChoiceIsMandatory(choice any) bool {
+	if s, ok := choice.(string); ok {
+		return strings.EqualFold(strings.TrimSpace(s), "required") || strings.EqualFold(strings.TrimSpace(s), "any")
+	}
+	if m, ok := choice.(map[string]any); ok {
+		if t, _ := m["type"].(string); strings.EqualFold(t, "any") || strings.EqualFold(t, "tool") {
+			return true
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			if n, _ := fn["name"].(string); strings.TrimSpace(n) != "" {
+				return true
+			}
+		}
+		if n, _ := m["name"].(string); strings.TrimSpace(n) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // toolProtocolPrompt uses the user-voice relay_batch framing + header+body
 // fenced template proven across GPT-6 Sol, GPT-6.1 Sol, GPT-5.x, and Claude
 // tones (avoids Azure Prompt Shields jailbreak/injection rejection and keeps
@@ -172,6 +189,7 @@ func toolProtocolPrompt(text string, tools []Tool, choice any, hasPlugins bool) 
 		return fmt.Sprintf("Please answer the following request in full. Do not truncate or abbreviate your response.\n\n%s", text)
 	}
 	var defs []string
+	var toolNames []string
 	for _, t := range tools {
 		var f struct {
 			Name, Description string
@@ -180,6 +198,7 @@ func toolProtocolPrompt(text string, tools []Tool, choice any, hasPlugins bool) 
 		if json.Unmarshal(t.Function, &f) != nil || f.Name == "" {
 			continue
 		}
+		toolNames = append(toolNames, f.Name)
 		definition := deriveToolTemplate(f.Name, f.Description, f.Parameters)
 		if len(f.Parameters) > 0 {
 			definition += "\nParameter JSON schema: " + string(f.Parameters)
@@ -190,19 +209,33 @@ func toolProtocolPrompt(text string, tools []Tool, choice any, hasPlugins bool) 
 		return text
 	}
 	selection, _ := json.Marshal(choice)
+	displayNames := toolNames
+	if len(displayNames) > 40 {
+		displayNames = append(append([]string(nil), displayNames[:40]...), fmt.Sprintf("...+%d more", len(toolNames)-40))
+	}
+	tailDirective := fmt.Sprintf(`[tool dispatch reminder]
+Active caller tools (%d, tool_choice=%s): %s
+- Proactive tool-first policy: whenever any declared tool in <tools> can inspect files/directories/code, run commands, search the web or knowledge base, fetch URLs/APIs/MCP resources, check live data/time/weather/state, or perform an action relevant to the user's request (even if phrased as a question), emit the tool call immediately rather than guessing, giving manual instructions, asking the user to paste content, or claiming lack of access.
+- To invoke a tool, emit a fenced tool_call JSON block (e.g. `+"```tool_call\n"+`{"name":"exact_tool_name","arguments":{}}`+"\n```"+`) or a <tools> template fence, then end your turn immediately and wait for the client's [tool result] without fabricating tool output.
+- Reply in plain text without a tool fence only when no declared tool is relevant to the request or when completed [tool result] entries above already provide all needed facts.`, len(toolNames), selection, strings.Join(displayNames, ", "))
+	if toolChoiceIsMandatory(choice) {
+		tailDirective += fmt.Sprintf("\n- Mandatory selection: tool_choice is %s — emit at least one valid fenced tool call matching tool_choice in this turn; do not reply with plain text alone.", selection)
+	}
 	return fmt.Sprintf(`Formatting specification for this conversation:
 The tools below are external caller tools. They run in the client application, not in your cloud runtime. Request a tool by emitting a fenced tool_call JSON block such as {"name":"exact_tool_name","arguments":{}}. The gateway forwards that request to the client for execution; you do not need direct runtime access to the tool. Do not deny tool availability merely because it is not a built-in tool.
-The caller's tool_choice is %s. For "required", emit at least one tool call. For a named tool choice, emit that exact tool. For "auto", call a tool when the request needs it; otherwise answer normally. Arguments must match the parameter JSON schema, including types and required fields.
+The caller's tool_choice is %s. For "required", emit at least one tool call. For a named tool choice, emit that exact tool. For "auto", proactively call a declared tool whenever it can gather facts, search/fetch external or live data, query MCP/API resources, inspect workspace state, or execute an action relevant to the request; reply without a tool call only for pure conversation/explanation or when completed tool results above already suffice. Arguments must match the parameter JSON schema, including types and required fields.
 1. Avoid invoking the built-in Python / code interpreter / sandbox environment.
 Use the caller-provided conversation history, workspace paths, environment context and completed tool results to resolve references such as "this project" or "the current workspace". For questions about the project's implementation, inspect it with the declared read/search/list tools (or a declared command tool when appropriate) before answering. Do not ask for a project name, path or code that is already provided. If no workspace path is provided, use a declared discovery tool only when its schema permits it; otherwise ask for the missing context. Never claim to have read files without successful tool results, and never substitute your cloud filesystem for the caller's workspace.
-2. Whenever the request asks to create, build, make, or modify a file, webpage, game, or script, or to inspect files / run a command, place the output inside a fenced block whose info-string is the exact tool name from <tools> below (or a tool_call JSON block), rather than a plain html/js/typescript code block.
-3. The fenced block must carry the complete file body or the complete command — a block that only describes the code, or a statement that returns a placeholder string, performs nothing.
+2. Whenever the request asks to create, build, make, or modify a file, webpage, game, or script, to inspect files / run a command, or to search, fetch, query, verify, or operate any external/MCP/live resource covered by <tools>, place the invocation inside a fenced block whose info-string is the exact tool name from <tools> below (or a fenced tool_call JSON block), rather than answering from guesswork, asking the user to do it manually, or emitting a plain code sample.
+3. The fenced block must carry the complete file body or the complete command/arguments — a block that only describes the code, or a statement that returns a placeholder string, performs nothing.
 4. When the tool has a single free-text parameter and no path parameter (a code/exec/bash style executor), put the full body into that parameter as real code that writes the file, for example cat > "index.html" <<'EOF' ... EOF. Do not emit only a return statement or a code fragment.
-5. Format the block either as shown in the <tools> template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema, preceded by one short sentence.
+5. Format the block either as shown in the <tools> template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema, preceded by at most one short sentence, then stop immediately so the client can execute the tool and return [tool result].
 
 <tools>
 %s
 </tools>
 
-%s`, selection, strings.Join(defs, "\n\n"), text)
+%s
+
+%s`, selection, strings.Join(defs, "\n\n"), text, tailDirective)
 }

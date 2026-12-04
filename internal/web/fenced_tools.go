@@ -208,16 +208,26 @@ func scanTopLevelFences(text string) []scannedFence {
 }
 
 // coerceToolCallEnvelope extracts a tool call from a JSON envelope of shape
-// {"name": "<tool>", "arguments": {...}} (used by ```tool_call / ```json blocks).
+// {"name": "<tool>", "arguments": {...}} or OpenAI nested
+// {"type": "function", "function": {"name": "<tool>", "arguments": ...}}.
 func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed map[string]bool, choice any, idx int) (detectedToolCall, bool) {
 	if obj == nil {
 		return detectedToolCall{}, false
 	}
 	var rawName string
-	for _, k := range []string{"name", "tool", "tool_name", "function"} {
-		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+	var nestedFn map[string]any
+	if fnObj, ok := obj["function"].(map[string]any); ok {
+		nestedFn = fnObj
+		if s, ok := fnObj["name"].(string); ok && strings.TrimSpace(s) != "" {
 			rawName = strings.TrimSpace(s)
-			break
+		}
+	}
+	if rawName == "" {
+		for _, k := range []string{"name", "tool", "tool_name", "function"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				rawName = strings.TrimSpace(s)
+				break
+			}
 		}
 	}
 	if rawName == "" {
@@ -236,10 +246,20 @@ func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed 
 		return detectedToolCall{}, false
 	}
 	var argsVal any
-	for _, k := range []string{"arguments", "parameters", "input", "args"} {
-		if v, exists := obj[k]; exists && v != nil {
-			argsVal = v
-			break
+	if nestedFn != nil {
+		for _, k := range []string{"arguments", "parameters", "input", "args"} {
+			if v, exists := nestedFn[k]; exists && v != nil {
+				argsVal = v
+				break
+			}
+		}
+	}
+	if argsVal == nil {
+		for _, k := range []string{"arguments", "parameters", "input", "args"} {
+			if v, exists := obj[k]; exists && v != nil {
+				argsVal = v
+				break
+			}
 		}
 	}
 	var argsMap map[string]any
@@ -247,14 +267,17 @@ func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed 
 	case map[string]any:
 		argsMap = av
 	case string:
-		if json.Unmarshal([]byte(strings.TrimSpace(av)), &argsMap) != nil {
+		trimmed := strings.TrimSpace(av)
+		if trimmed == "" {
+			argsMap = map[string]any{}
+		} else if json.Unmarshal([]byte(trimmed), &argsMap) != nil {
 			b, typ := buildShellToolArgs(resolved, tools, av, nil)
 			return detectedToolCall{ID: callID(resolved, string(b), idx), Type: typ, Name: resolved, Arguments: b}, true
 		}
 	default:
 		argsMap = map[string]any{}
 		for k, v := range obj {
-			if k != "name" && k != "tool" && k != "tool_name" && k != "function" && k != "type" && k != "id" {
+			if k != "name" && k != "tool" && k != "tool_name" && k != "function" && k != "type" && k != "id" && k != "index" {
 				argsMap[k] = v
 			}
 		}
@@ -264,6 +287,64 @@ func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed 
 	}
 	b, _ := json.Marshal(argsMap)
 	return detectedToolCall{ID: callID(resolved, string(b), idx), Type: toolType(resolved, tools), Name: resolved, Arguments: b}, true
+}
+
+func isToolEnvelopeInfoString(lowName string) bool {
+	switch lowName {
+	case "", "json", "jsonc", "tool_call", "tool_calls", "tool-call", "tool-calls",
+		"tool", "tools", "function_call", "function_calls", "call_tool":
+		return true
+	}
+	return false
+}
+
+func coerceToolCallValue(v any, raw string, tools []map[string]any, allowed map[string]bool, choice any, startIdx int) []detectedToolCall {
+	var out []detectedToolCall
+	switch tv := v.(type) {
+	case map[string]any:
+		for _, listKey := range []string{"tool_calls", "calls", "functions"} {
+			if arr, ok := tv[listKey].([]any); ok && len(arr) > 0 {
+				for _, item := range arr {
+					if m, ok := item.(map[string]any); ok {
+						if call, ok := coerceToolCallEnvelope(m, tools, allowed, choice, startIdx+len(out)); ok {
+							out = append(out, call)
+						}
+					}
+				}
+				if len(out) > 0 {
+					return out
+				}
+			}
+		}
+		if call, ok := coerceToolCallEnvelope(tv, tools, allowed, choice, startIdx); ok {
+			return []detectedToolCall{call}
+		}
+	case []any:
+		for _, item := range tv {
+			if m, ok := item.(map[string]any); ok {
+				if call, ok := coerceToolCallEnvelope(m, tools, allowed, choice, startIdx+len(out)); ok {
+					out = append(out, call)
+				}
+			}
+		}
+		return out
+	}
+	// Support NDJSON (multiple JSON objects separated by newlines in one fence).
+	if v == nil && strings.Contains(raw, "{") {
+		for _, rawLine := range strings.Split(raw, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if !strings.HasPrefix(line, "{") || !strings.HasSuffix(line, "}") {
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(line), &obj) == nil {
+				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, startIdx+len(out)); ok {
+					out = append(out, call)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func declaredWriteTool(tools []map[string]any) (string, string, string) {
@@ -379,7 +460,7 @@ func matchDeclaredPropKey(key string, props map[string]any, bodyParam string) (s
 	pathAliases := map[string]bool{"path": true, "file_path": true, "filepath": true, "filename": true, "file": true, "target_file": true}
 	if pathAliases[low] {
 		for _, cand := range []string{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"} {
-			if _, ok := props[cand]; ok && cand != bodyParam {
+			if _, ok := props[cand]; ok && (cand != bodyParam || len(props) == 1) {
 				return cand, true
 			}
 		}
@@ -474,13 +555,11 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 		var v any
 		_ = json.Unmarshal([]byte(args), &v)
 		lowName := strings.ToLower(name)
-		// 1) Universal ```tool_call or ```json envelope: {"name": "<tool>", "arguments": {...}}
-		if lowName == "tool_call" || lowName == "json" || lowName == "" {
-			if obj, ok := v.(map[string]any); ok {
-				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {
-					out = append(out, call)
-					continue
-				}
+		// 1) Universal ```tool_call / ```tool_calls / ```json envelope (single object, array, wrapper, or NDJSON).
+		if isToolEnvelopeInfoString(lowName) && !allowed[name] {
+			if calls := coerceToolCallValue(v, args, tools, allowed, choice, len(out)); len(calls) > 0 {
+				out = append(out, calls...)
+				continue
 			}
 			continue
 		}

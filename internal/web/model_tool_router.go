@@ -89,10 +89,12 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 		return nil, true
 	}
 	if fenced := fencedToolCalls(text, tools, choice); len(fenced) > 0 {
-		return fenced, true
+		valid, _ := validateDetectedToolCalls(fenced, tools, choice)
+		return valid, true
 	}
 	if calls, ok := extractToolCalls(text, tools, choice); ok {
-		return calls, true
+		valid, _ := validateDetectedToolCalls(calls, tools, choice)
+		return valid, true
 	}
 	// Fallback: try the old JSON format
 	if i := strings.Index(text, "```"); i >= 0 {

@@ -178,3 +178,79 @@ func TestFenceStreamHoldsToolCallWithNestedMarkdownCodeBlock(t *testing.T) {
 		}
 	}
 }
+
+func TestProactiveToolEnvelopeVariantsXMLAndRefusalDetection(t *testing.T) {
+	tools := []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name": "read_file",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"file_path": map[string]any{"type": "string"},
+					},
+					"required": []any{"file_path"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name": "get_weather",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"city": map[string]any{"type": "string"},
+					},
+					"required": []any{"city"},
+				},
+			},
+		},
+	}
+
+	// 1) ```tool_calls array + OpenAI nested function shape.
+	arrayReply := "```tool_calls\n[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"cmd/server/main.go\\\"}\"}},{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]\n```"
+	validArr, rejArr := validateDetectedToolCalls(fencedToolCalls(arrayReply, tools, "auto"), tools, "auto")
+	if len(rejArr) != 0 || len(validArr) != 2 || validArr[0].Name != "read_file" || validArr[1].Name != "get_weather" {
+		t.Fatalf("tool_calls array parse failed: valid=%+v rejected=%+v", validArr, rejArr)
+	}
+
+	// 2) NDJSON inside a single ```tool_call fence.
+	ndjsonReply := "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"file_path\":\"a.go\"}}\n{\"name\":\"read_file\",\"arguments\":{\"file_path\":\"b.go\"}}\n```"
+	validND, rejND := validateDetectedToolCalls(fencedToolCalls(ndjsonReply, tools, "auto"), tools, "auto")
+	if len(rejND) != 0 || len(validND) != 2 {
+		t.Fatalf("NDJSON tool_call parse failed: valid=%+v rejected=%+v", validND, rejND)
+	}
+
+	// 3) Single-property path alias header (path: -> file_path) without keeping "path: " prefix.
+	aliasHeaderReply := "```read_file\npath: internal/web/server.go\n```"
+	validAlias, rejAlias := validateDetectedToolCalls(fencedToolCalls(aliasHeaderReply, tools, "auto"), tools, "auto")
+	if len(rejAlias) != 0 || len(validAlias) != 1 || string(validAlias[0].Arguments) != `{"file_path":"internal/web/server.go"}` {
+		t.Fatalf("single-prop path alias failed: valid=%+v rejected=%+v", validAlias, rejAlias)
+	}
+
+	// 4) XML <tool_call> tag parsed via parseModelToolDecision.
+	xmlReply := "Let me check.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n</tool_call>"
+	xmlCalls, ok := parseModelToolDecision(xmlReply, tools, "auto")
+	if !ok || len(xmlCalls) != 1 || xmlCalls[0].Name != "get_weather" {
+		t.Fatalf("XML <tool_call> parse failed: ok=%v calls=%+v", ok, xmlCalls)
+	}
+
+	// 5) Long Chinese web-chat capability disclaimer (>200 UTF-8 bytes) detected as tool refusal.
+	cnRefusal := "抱歉，作为云端 AI 助手，我目前无法直接访问您的本地文件系统或直接读取项目目录中的代码文件。如果您方便的话，请把相关代码粘贴发送给我，我会立即帮您分析排查问题。"
+	if !isToolRefusal(cnRefusal) {
+		t.Fatalf("expected Chinese local-access disclaimer (%d bytes) to be detected as tool refusal", len(cnRefusal))
+	}
+
+	// 6) External client model aliases route to capable tones instead of casual magic.
+	if tone, err := reasoningTone("claude-sonnet-4-5-20250929", ""); err != nil || tone != "Claude_Sonnet" {
+		t.Fatalf("claude-sonnet-4-5 routed to %q err=%v", tone, err)
+	}
+	if tone, err := reasoningTone("claude-opus-4-6", ""); err != nil || tone != "Claude_Opus" {
+		t.Fatalf("claude-opus-4-6 routed to %q err=%v", tone, err)
+	}
+	if tone, err := reasoningTone("gpt-4o", ""); err != nil || tone != "Gpt_5_6_Chat" {
+		t.Fatalf("gpt-4o routed to %q err=%v", tone, err)
+	}
+}

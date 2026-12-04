@@ -67,9 +67,16 @@ func TestToolProtocolPromptDescribesCallerExecutionAndSchema(t *testing.T) {
 		`tool_choice is "required"`,
 		`"days":{"type":"integer"}`,
 		`"required":["city","days"]`,
+		"[tool dispatch reminder]",
+		"Active caller tools (1, tool_choice=\"required\"): get_weather",
 	} {
 		if !strings.Contains(prompt, expected) {
 			t.Fatalf("tool protocol prompt is missing %q", expected)
 		}
+	}
+	userPos := strings.Index(prompt, "Weather in Berlin")
+	tailPos := strings.Index(prompt, "[tool dispatch reminder]")
+	if userPos < 0 || tailPos <= userPos {
+		t.Fatalf("expected [tool dispatch reminder] after user message (userPos=%d tailPos=%d)", userPos, tailPos)
 	}
 }
