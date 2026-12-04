@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -71,6 +72,9 @@ func openCacheStats() *CacheStats {
 }
 
 func statsPath() string {
+	if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+		return filepath.Join(dir, "stats.json")
+	}
 	h, _ := os.UserHomeDir()
 	return filepath.Join(h, ".config", "m365-copilot2api", "stats.json")
 }

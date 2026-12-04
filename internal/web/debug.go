@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,11 @@ type debugStore struct {
 func openDebugStore() *debugStore {
 	p := strings.TrimSpace(os.Getenv("M365_DEBUG_LOG"))
 	if p == "" {
-		p = "debug-logs.jsonl"
+		if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+			p = filepath.Join(dir, "debug-logs.jsonl")
+		} else {
+			p = "debug-logs.jsonl"
+		}
 	}
 	return &debugStore{path: p}
 }

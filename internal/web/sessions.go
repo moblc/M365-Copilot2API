@@ -150,9 +150,13 @@ type userSessionStore struct {
 }
 
 func openUserSessionStore(ttl time.Duration) *userSessionStore {
-	path := os.Getenv("M365_USER_SESSION_CACHE")
+	path := strings.TrimSpace(os.Getenv("M365_USER_SESSION_CACHE"))
 	if path == "" {
-		path = filepath.Join(os.TempDir(), "m365-copilot2api-user-sessions.json")
+		if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+			path = filepath.Join(dir, "user-sessions.json")
+		} else {
+			path = filepath.Join(os.TempDir(), "m365-copilot2api-user-sessions.json")
+		}
 	}
 	s := &userSessionStore{path: path, data: map[string]userSession{}, ttl: ttl}
 	s.persist = &persistStore{flush: s.flush}
