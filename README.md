@@ -189,6 +189,59 @@ go build -o m365-copilot2api ./cmd/server
 
 > 有多个 M365 账号时可以重复授权，网关会以轮询 + 故障转移的方式自动调度全部账号。
 
+### 单账号 ROPC 诊断
+
+在项目根目录用交互式终端运行。仅测试本人有权使用的工作或学校账号。两种工具都不需要启动网关，任选一种即可。
+
+**Go 版**直接调用网关的 `auth.ROPC` 和 ChatHub 客户端，读取当前终端的 OAuth 和出站代理环境变量。首次运行需要下载 Go 依赖。
+
+```bash
+# 登录并发送一条测试消息
+go run ./cmd/ropc-probe
+
+# 只验证登录
+go run ./cmd/ropc-probe --auth-only
+
+# 使用相同的客户端和权限，改用浏览器 PKCE 登录并测试对话
+go run ./cmd/ropc-probe --pkce
+
+# 使用 PKCE 登录，只检查该账号返回的模型选择器，不发送消息
+go run ./cmd/ropc-probe --pkce --models
+```
+
+如果出现 `invalid_client / AADSTS7000218`，说明本次请求缺少应用凭据。重复输入用户密码无法解决这个问题。使用 `--pkce` 时，在浏览器中打开工具打印的链接，选择目标账号并登录。将包含 `code` 和 `state` 的完整回调网址仅粘贴到本次运行的终端。工具会验证回调地址和随机生成的 `state`。此模式需要人工登录，成功结果仅适用于 PKCE。
+
+**Python 版**采用 Go 服务默认的客户端和权限，直接请求微软的 `organizations` 端点，不读取服务端的自定义设置。
+
+```bash
+# 只验证登录，无需第三方依赖
+python3 scripts/ropc_probe.py --auth-only
+
+# 完整测试，包含登录和一条真实的 Copilot 消息
+python3 -m venv .venv
+.venv/bin/python -m pip install 'websockets>=14,<16'
+.venv/bin/python scripts/ropc_probe.py
+```
+
+密码在终端隐藏输入。脚本只使用本次登录得到的令牌，不写入账号池或凭据文件。完整测试会消耗一次对话请求，可能留下云端会话记录。收到预期回复 `PONG` 才判定对话成功。退出码 2 代表授权失败，3 代表对话未通过。遇到 MFA、改密或同意提示时，请通过浏览器 PKCE 登录。
+
+### 账号模型同步
+
+在控制台「设置 → 模型映射」中点击「同步模型」，或单独运行上面的 `--pkce --models` 诊断。网关使用第一个有刷新令牌的账号请求 `POST https://copilot.cloud.microsoft/resources/app-shell-action`（`RefreshNavPane` action）。此路径和 `availableModelSelectionOptions[].itemGroup` 嵌套格式来自 2026-12-29 的浏览器响应。只读取真实选择器，不再从公共前端 JavaScript 文件猜测账号可用模型。不复用抓包中的会话 Cookie 或客户端权限声明；浏览器抓包确认了响应格式，CLI 的 Bearer 请求仍需账号实测。
+
+- 成功时，模型目录依据账号选择器返回的 ID（以及管理员手动映射、独立图片接口的模型）生成。
+- 失败时，保留最近一次成功结果；没有成功记录时保留历史兼容列表，控制台明确标记该列表尚未验证，并显示同步错误。
+- 通用选择器 `Magic`、`Chat`、`Reasoning` 分别映射为 `copilot-auto`、`copilot-fast`、`copilot-deep-thinking`。这些选择档位不代表特定的底层 GPT 或 Claude 版本。
+- 如微软接口或返回结构发生变化，诊断会提示失败，而不是把历史列表伪装成新同步结果。选择器验证并不能证明账号池中每个账号都支持同样的模型。
+
+若 `--models` 提示缺少选择器字段，可以通过浏览器开发者工具的 Network 面板重新加载已登录的 Copilot 页面、展开模型菜单，并导出经过清理的 HAR。使用离线诊断模式（不需要重新授权）：
+
+```bash
+go run ./cmd/ropc-probe --models-har ~/Downloads/copilot.har
+```
+
+它仅输出已知 Copilot 服务的请求方法、安全路由、HTTP 状态及识别到的选择器 ID。对于仅出现字段标记而无法解析的序列化响应，会标记为候选，不宣称模型可用。不要分享原始 HAR 文件、请求头、令牌或回调地址。
+
 ## 配置说明
 
 全部通过环境变量配置，也可以用 `.env.example` 作为起点。应用启动时会优先读取显式设置的环境变量。

@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,7 +82,7 @@ func (c *M365CloudClient) getAccessToken() (string, error) {
 	resp, err := c.httpClient.Post(
 		fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", c.tenantID),
 		"application/x-www-form-urlencoded",
-		io.NopCloser(stringReader(payload)),
+		strings.NewReader(payload),
 	)
 	if err != nil {
 		return "", fmt.Errorf("token refresh: %w", err)
@@ -130,13 +133,16 @@ func (c *M365CloudClient) doAPI(action string, payload map[string]any) (map[stri
 			reqBody[k] = v
 		}
 	}
+	return c.postAPI("https://copilot.cloud.microsoft/chat", token, reqBody, false)
+}
 
+func (c *M365CloudClient) postAPI(endpoint, token string, reqBody map[string]any, appShell bool) (map[string]any, error) {
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", "https://copilot.cloud.microsoft/chat", io.NopCloser(stringReader(string(jsonBody))))
+	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -149,7 +155,17 @@ func (c *M365CloudClient) doAPI(action string, payload map[string]any) (map[stri
 	req.Header.Set("Referer", "https://copilot.cloud.microsoft/")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	resp, err := c.httpClient.Do(req)
+	client := c.httpClient
+	if appShell {
+		req.Header.Set("Referer", "https://copilot.cloud.microsoft/home")
+		req.Header.Set("X-Route-Id", "app-shell-action")
+		req.Header.Set("X-Host-Context", `{"clientPlatform":"web","hostName":"officeweb","appName":"SSR","appMode":"default"}`)
+		// Do not forward this request or its account context to redirects.
+		copyClient := *c.httpClient
+		copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copyClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("do request: %w", err)
 	}
@@ -184,6 +200,59 @@ func (c *M365CloudClient) doAPI(action string, payload map[string]any) (map[stri
 	}
 
 	return result, nil
+}
+
+const modelAppShellURL = "https://copilot.cloud.microsoft/resources/app-shell-action"
+
+// Only populate identity hints from the token actually obtained for this
+// account. Never copy cookies, account identity, eligibility or policy
+// flags from a browser capture.
+func modelSelectorState(token string) map[string]any {
+	state := map[string]any{}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return state
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return state
+	}
+	var claims map[string]any
+	if json.Unmarshal(raw, &claims) != nil {
+		return state
+	}
+	oid, _ := claims["oid"].(string)
+	tid, _ := claims["tid"].(string)
+	if oid == "" || tid == "" {
+		return state
+	}
+	info := map[string]any{"objectId": oid, "tenantId": tid}
+	if tid != "9188040d-6c67-4c5b-b112-36a304b66dad" {
+		info["accountType"] = "AAD"
+	}
+	for _, key := range []string{"preferred_username", "upn", "unique_name"} {
+		if name, ok := claims[key].(string); ok && name != "" {
+			info["accountUpn"] = name
+			break
+		}
+	}
+	state["accountInfo"] = info
+	return state
+}
+
+func (c *M365CloudClient) modelSelectorResponse() (map[string]any, error) {
+	token, err := c.getAccessToken()
+	if err != nil {
+		return nil, err
+	}
+	// Request path and action parameters observed in the current HAR. The
+	// server determines account availability; no client eligibility overrides.
+	return c.postAPI(modelAppShellURL, token, map[string]any{
+		"action": "RefreshNavPane", "conversationHistoryFilter": nil,
+		"skipNotebooks": false, "skipAgentListCache": false,
+		"preservePinnedChats": false, "enableLastMessage": false,
+		"state": modelSelectorState(token),
+	}, true)
 }
 
 func (c *M365CloudClient) DeleteConversation(conversationID string) error {
@@ -305,23 +374,34 @@ func (c *M365CloudClient) CleanupOldConversations(maxAge time.Duration, keepN in
 	return deleted, nil
 }
 
-type stringReader string
-
-func (s stringReader) Read(p []byte) (int, error) {
-	n := copy(p, s)
-	if n >= len(s) {
-		return n, io.EOF
-	}
-	return n, nil
-}
-
-var m365CloudClient *M365CloudClient
+var (
+	m365CloudClient   *M365CloudClient
+	m365CloudClientMu sync.RWMutex
+)
 
 func InitM365CloudClient(clientID, tenantID, refreshToken string) {
-	m365CloudClient = NewM365CloudClient(clientID, tenantID, refreshToken)
+	setM365CloudClient(NewM365CloudClient(clientID, tenantID, refreshToken))
+}
+
+func setM365CloudClient(c *M365CloudClient) {
+	m365CloudClientMu.Lock()
+	defer m365CloudClientMu.Unlock()
+	if m365CloudClient == c {
+		return
+	}
+	m365CloudClient = c
+	// A selector belongs to the authenticated account that returned it.
+	dynamicMu.Lock()
+	dynamicTones = nil
+	dynamicAt = time.Time{}
+	dynamicAttemptAt = time.Time{}
+	dynamicErr = ""
+	dynamicMu.Unlock()
 }
 
 func GetM365CloudClient() *M365CloudClient {
+	m365CloudClientMu.RLock()
+	defer m365CloudClientMu.RUnlock()
 	return m365CloudClient
 }
 
@@ -338,7 +418,7 @@ type cloudClientEntry struct {
 // exact M365 account that created them rather than only accounts[0].
 func (s *Server) cloudClientForAccount(accountID string) *M365CloudClient {
 	if s == nil {
-		return m365CloudClient
+		return GetM365CloudClient()
 	}
 	if accountID != "" && s.tokens != nil {
 		if acc, ok := s.tokens.Get(accountID); ok && strings.TrimSpace(acc.RefreshToken) != "" {
@@ -377,8 +457,8 @@ func (s *Server) cloudClientForAccount(accountID string) *M365CloudClient {
 			return cc
 		}
 	}
-	if m365CloudClient != nil {
-		return m365CloudClient
+	if c := GetM365CloudClient(); c != nil {
+		return c
 	}
 	if s.tokens != nil {
 		for _, acc := range s.tokens.List() {
@@ -405,81 +485,122 @@ func (s *Server) allAccountCloudClients() map[string]*M365CloudClient {
 			}
 		}
 	}
-	if len(out) == 0 && m365CloudClient != nil {
-		out["default"] = m365CloudClient
+	if c := GetM365CloudClient(); len(out) == 0 && c != nil {
+		out["default"] = c
 	}
 	return out
 }
 
-// DiscoverTones queries the authenticated M365 web session (RefreshNavPane
-// store metadata and the authenticated /chat HTML/JS bundles) for upstream
-// tone identifiers so newly rolled-out models are picked up automatically.
-func (c *M365CloudClient) DiscoverTones() []string {
+// DiscoverTones queries the captured app-shell navigation endpoint. Only
+// selectable IDs in model metadata are evidence of account availability.
+func (c *M365CloudClient) DiscoverTones() ([]string, error) {
 	if c == nil {
-		return nil
+		return nil, fmt.Errorf("no authorized account available")
 	}
-	seen := map[string]bool{}
-	if result, err := c.doAPI("RefreshNavPane", map[string]any{}); err == nil {
-		collectModelSelectorTones(result, seen)
-		if raw, err := json.Marshal(result); err == nil {
-			for _, m := range upstreamTonePattern.FindAllString(string(raw), -1) {
-				seen[m] = true
-			}
+	result, err := c.modelSelectorResponse()
+	if err != nil {
+		if e, ok := err.(*UpstreamHTTPError); ok {
+			return nil, fmt.Errorf("RefreshNavPane HTTP %d", e.Status)
 		}
+		return nil, fmt.Errorf("RefreshNavPane failed (%T); check account authorization and upstream API", err)
 	}
-	if token, err := c.getAccessToken(); err == nil && token != "" {
-		req, err := http.NewRequest("GET", "https://copilot.cloud.microsoft/chat", nil)
-		if err == nil {
-			req.Header.Set("Authorization", "Bearer "+token)
-			req.Header.Set("User-Agent", chromeUA)
-			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-			if resp, err := c.httpClient.Do(req); err == nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-				resp.Body.Close()
-				html := string(body)
-				for _, m := range upstreamTonePattern.FindAllString(html, -1) {
-					seen[m] = true
-				}
-				for _, bundleURL := range extractBundleURLs(html) {
-					if bResp, bErr := c.httpClient.Get(bundleURL); bErr == nil {
-						bundle, _ := io.ReadAll(io.LimitReader(bResp.Body, 4<<20))
-						bResp.Body.Close()
-						for _, m := range upstreamTonePattern.FindAllString(string(bundle), -1) {
-							seen[m] = true
-						}
-					}
-				}
-			}
+	inspection := InspectModelSelector(result)
+	if len(inspection.Tones) == 0 {
+		if !inspection.OptionsFound {
+			return nil, fmt.Errorf("RefreshNavPane JSON response contains no availableModelSelectionOptions (modelSelectorMetadata present: %t)", inspection.MetadataFound)
 		}
+		return nil, fmt.Errorf("RefreshNavPane contains availableModelSelectionOptions, but no recognized selectable IDs")
 	}
-	if len(seen) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(seen))
-	for t := range seen {
-		out = append(out, t)
-	}
-	return out
+	return inspection.Tones, nil
 }
 
-func collectModelSelectorTones(v any, seen map[string]bool) {
+// ModelSelectorInspection records only flags and recognized selector IDs.
+// It is intentionally safe to report without dumping the response payload.
+type ModelSelectorInspection struct {
+	MetadataFound bool
+	OptionsFound  bool
+	Tones         []string
+}
+
+func InspectModelSelector(v any) ModelSelectorInspection {
+	inspection := ModelSelectorInspection{}
+	seen := map[string]bool{}
+	collectModelSelectorTones(v, seen, &inspection)
+	for t := range seen {
+		inspection.Tones = append(inspection.Tones, t)
+	}
+	sort.Strings(inspection.Tones)
+	return inspection
+}
+
+func collectModelSelectorTones(v any, seen map[string]bool, inspection *ModelSelectorInspection) {
 	switch node := v.(type) {
 	case map[string]any:
+		if _, ok := node["modelSelectorMetadata"]; ok {
+			inspection.MetadataFound = true
+		}
+		if _, ok := node["availableModelSelectionOptions"]; ok {
+			inspection.OptionsFound = true
+		}
 		if opts, ok := node["availableModelSelectionOptions"].([]any); ok {
-			for _, rawOpt := range opts {
-				if opt, ok := rawOpt.(map[string]any); ok {
-					if id, ok := opt["id"].(string); ok && strings.TrimSpace(id) != "" {
-						seen[strings.TrimSpace(id)] = true
-					}
-				}
+			for _, opt := range opts {
+				collectSelectorOption(opt, seen)
 			}
+			return
 		}
 		for _, child := range node {
-			collectModelSelectorTones(child, seen)
+			collectModelSelectorTones(child, seen, inspection)
 		}
 	case []any:
-		for _, item := range node {
-			collectModelSelectorTones(item, seen)
+		for _, child := range node {
+			collectModelSelectorTones(child, seen, inspection)
 		}
 	}
+}
+
+// Group containers may contain nested option lists. Their own ID is a menu
+// label, not a request tone. Ignore disabled options and arbitrary strings.
+func collectSelectorOption(v any, seen map[string]bool) {
+	node, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	for _, key := range []string{"disabled", "isDisabled"} {
+		if disabled, _ := node[key].(bool); disabled {
+			return
+		}
+	}
+	for _, key := range []string{"isAvailable", "isEnabled"} {
+		if enabled, ok := node[key].(bool); ok && !enabled {
+			return
+		}
+	}
+	hasChildren := false
+	for _, key := range []string{"availableModelSelectionOptions", "modelSelectionOptions", "itemGroup", "subOptions", "options", "children", "items"} {
+		if children, ok := node[key].([]any); ok && len(children) > 0 {
+			hasChildren = true
+			for _, child := range children {
+				collectSelectorOption(child, seen)
+			}
+		}
+	}
+	if hasChildren {
+		return
+	}
+	id, _ := node["id"].(string)
+	id = strings.TrimSpace(id)
+	if len(id) > 128 || !upstreamTonePattern.MatchString(id) {
+		return
+	}
+	// Retain the exact ID case returned by the service and deterministically
+	// deduplicate case aliases if both were returned.
+	for prev := range seen {
+		if strings.EqualFold(prev, id) {
+			if prev <= id {
+				return
+			}
+			delete(seen, prev)
+		}
+	}
+	seen[id] = true
 }

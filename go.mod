@@ -8,6 +8,7 @@ require (
 	github.com/tiktoken-go/tokenizer v0.7.0
 	golang.org/x/crypto v0.33.0
 	golang.org/x/net v0.35.0
+	golang.org/x/term v0.29.0
 )
 
 require (

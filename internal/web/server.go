@@ -333,21 +333,19 @@ func (s *Server) PreheatPool() {
 }
 
 func (s *Server) InitM365CloudClient() {
-	accounts := s.tokens.List()
-	if len(accounts) == 0 {
-		return
+	// Use the same account-aware client (including the outbound proxy) as
+	// the rest of the cloud APIs, and select the first usable refresh token.
+	for _, acc := range s.tokens.List() {
+		if strings.TrimSpace(acc.RefreshToken) == "" {
+			continue
+		}
+		if c := s.cloudClientForAccount(acc.ID); c != nil {
+			setM365CloudClient(c)
+			scheduleModelSync()
+			return
+		}
 	}
-	acc := accounts[0]
-	clientID := os.Getenv("M365_CLIENT_ID")
-	if clientID == "" {
-		clientID = acc.ClientID
-	}
-	if clientID == "" {
-		clientID = auth.DefaultClientID
-	}
-	InitM365CloudClient(clientID, acc.TID, acc.RefreshToken)
-	log.Printf("[m365-cloud] client initialized for account %s", acc.Email)
-	go syncUpstreamTones()
+	setM365CloudClient(nil)
 }
 
 // keepPoolWarm re-warms the accounts most likely to serve the next requests,
@@ -1157,6 +1155,8 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
+	s.cloudClients.Delete(body.ID)
+	s.InitM365CloudClient()
 	jsonOut(w, map[string]string{"status": "deleted"})
 }
 
@@ -1187,6 +1187,7 @@ func (s *Server) provisionAccount(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "upsert_error", err.Error())
 		return
 	}
+	s.InitM365CloudClient()
 	jsonOut(w, map[string]any{"status": "provisioned", "account": map[string]any{
 		"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName,
 		"status": acc.Status, "expiresAt": acc.ExpiresAt,
@@ -1760,7 +1761,18 @@ type responseFormat struct {
 }
 
 func modelTone(model string) string {
+	if tones, status := modelDiscoverySnapshot(); status.Source == "account_selector" {
+		if tone, ok := modelSelectorTone(model, tones); ok {
+			return tone
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "copilot-auto":
+		return "Magic"
+	case "copilot-fast":
+		return "Chat"
+	case "copilot-deep-thinking":
+		return "Reasoning"
 	case "gpt-5.2", "gpt-5.2-quick":
 		return "Gpt_5_2_Chat"
 	case "gpt-5.2-reasoning", "gpt-5.2-think-deeper":
@@ -2133,9 +2145,9 @@ func (s *Server) adminModelSync(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	syncUpstreamTones()
-	tones := liveUpstreamTones()
-	jsonOut(w, map[string]any{"synced": true, "upstream_tones": tones, "count": len(tones)})
+	err := syncUpstreamTones()
+	tones, status := modelDiscoverySnapshot()
+	jsonOut(w, map[string]any{"synced": err == nil, "upstream_tones": tones, "count": len(tones), "discovery": status})
 }
 
 func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
@@ -2143,7 +2155,9 @@ func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	jsonOut(w, map[string]any{"object": "list", "data": modelCatalog()})
+	data := modelCatalog()
+	_, status := modelDiscoverySnapshot()
+	jsonOut(w, map[string]any{"object": "list", "data": data, "discovery": status})
 }
 
 // adminModelTest 由控制台模型测试调用，通过管理员会话鉴权，不依赖明文 API Key

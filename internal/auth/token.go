@@ -105,14 +105,46 @@ func RefreshWithScope(refreshToken, clientID, scope string) (TokenSet, error) {
 	return requestToken(form)
 }
 
+// ROPC requires an organization or tenant authority. Never send passwords
+// to an arbitrary URL configured for browser sign-in.
+func ropcEndpoint(authority string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(authority))
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid ROPC authority")
+	}
+	switch strings.ToLower(u.Host) {
+	case "login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn":
+	default:
+		return "", fmt.Errorf("unsupported ROPC authority host")
+	}
+	tenant := strings.TrimRight(strings.TrimPrefix(u.Path, "/"), "/")
+	switch strings.ToLower(tenant) {
+	case "", "common", "organizations":
+		tenant = "organizations"
+	case "consumers":
+		return "", fmt.Errorf("ROPC requires a work or school account")
+	}
+	if strings.Contains(tenant, "/") || tenant == "." || tenant == ".." {
+		return "", fmt.Errorf("invalid ROPC tenant")
+	}
+	return "https://" + u.Host + "/" + url.PathEscape(tenant) + "/oauth2/v2.0/token", nil
+}
+
 func ROPC(username, password string) (TokenSet, error) {
+	endpoint, err := ropcEndpoint(Authority())
+	if err != nil {
+		return TokenSet{}, err
+	}
 	form := url.Values{}
 	form.Set("client_id", ClientID())
 	form.Set("grant_type", "password")
 	form.Set("username", username)
 	form.Set("password", password)
 	form.Set("scope", Scope())
-	return requestTokenTenant(form, Authority()+"/organizations/oauth2/v2.0/token", "ROPC", "", "")
+	client := *outbound.HTTPClient()
+	client.Timeout = 30 * time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return requestTokenAt(&client, endpoint, form)
 }
 
 func requestTokenTenant(form url.Values, endpoint string, caller string, oid, tid string) (TokenSet, error) {
@@ -173,12 +205,16 @@ func requestTokenTenant(form url.Values, endpoint string, caller string, oid, ti
 }
 
 func requestToken(form url.Values) (TokenSet, error) {
-	req, err := http.NewRequest(http.MethodPost, TokenEndpoint(), strings.NewReader(form.Encode()))
+	return requestTokenAt(outbound.HTTPClient(), TokenEndpoint(), form)
+}
+
+func requestTokenAt(client *http.Client, endpoint string, form url.Values) (TokenSet, error) {
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return TokenSet{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := outbound.HTTPClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return TokenSet{}, err
 	}

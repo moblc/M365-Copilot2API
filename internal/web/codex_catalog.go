@@ -4,12 +4,9 @@ package web
 
 import (
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -164,106 +161,93 @@ func knownUpstreamTones() []string {
 }
 
 var (
-	dynamicTones []string
-	dynamicMu    sync.RWMutex
-	dynamicAt    time.Time
+	dynamicTones     []string
+	dynamicMu        sync.RWMutex
+	dynamicAt        time.Time
+	dynamicAttemptAt time.Time
+	dynamicErr       string
+	dynamicSyncMu    sync.Mutex
 
-	upstreamTonePattern = regexp.MustCompile(`\b(?:(?:Gpt|GPT)_[0-9]+(?:_[0-9]+)?_[A-Za-z0-9_]+|Claude_[A-Za-z0-9_]+|Grok_[A-Za-z0-9_]+|Muse_Spark|Critique|Magic)\b`)
-	cdnBundleURLPattern = regexp.MustCompile(`https://res\.public\.onecdn\.static\.microsoft/midgard/versionless-v2/[A-Za-z0-9._-]+\.js`)
-	mainBundlePattern   = regexp.MustCompile(`main\.[a-f0-9]{8}\.js`)
+	upstreamTonePattern = regexp.MustCompile(`^(?i:(?:gpt_[0-9]+(?:_[0-9]+)?_[a-z0-9_]+|claude_[a-z0-9_]+|grok_[a-z0-9_]+|muse_spark|critique|magic|chat|reasoning))$`)
 	digitsOnlyPattern   = regexp.MustCompile(`^[0-9]+$`)
 )
 
-func extractBundleURLs(html string) []string {
-	seen := map[string]bool{}
-	var urls []string
-	for _, u := range cdnBundleURLPattern.FindAllString(html, -1) {
-		if !seen[u] {
-			seen[u] = true
-			urls = append(urls, u)
-		}
+type modelDiscoveryStatus struct {
+	Source      string     `json:"source"`
+	LastSuccess *time.Time `json:"last_success,omitempty"`
+	LastAttempt *time.Time `json:"last_attempt,omitempty"`
+	Error       string     `json:"error,omitempty"`
+}
+
+func modelDiscoverySnapshot() ([]string, modelDiscoveryStatus) {
+	dynamicMu.RLock()
+	defer dynamicMu.RUnlock()
+	status := modelDiscoveryStatus{Source: "legacy", Error: dynamicErr}
+	if !dynamicAttemptAt.IsZero() {
+		at := dynamicAttemptAt
+		status.LastAttempt = &at
 	}
-	if m := mainBundlePattern.FindString(html); m != "" {
-		u := "https://res.public.onecdn.static.microsoft/midgard/versionless-v2/" + m
-		if !seen[u] {
-			seen[u] = true
-			urls = append(urls, u)
-		}
+	if len(dynamicTones) > 0 {
+		status.Source = "account_selector"
+		at := dynamicAt
+		status.LastSuccess = &at
+		return append([]string(nil), dynamicTones...), status
 	}
-	if len(urls) > 5 {
-		urls = urls[:5]
-	}
-	return urls
+	return knownUpstreamTones(), status
 }
 
 func liveUpstreamTones() []string {
-	dynamicMu.RLock()
-	if dynamicAt.IsZero() || time.Since(dynamicAt) > 24*time.Hour {
-		dynamicMu.RUnlock()
-		go syncUpstreamTones()
-		dynamicMu.RLock()
-	}
-	t := dynamicTones
-	dynamicMu.RUnlock()
-	if len(t) > 0 {
-		return t
-	}
-	return knownUpstreamTones()
+	scheduleModelSync()
+	tones, _ := modelDiscoverySnapshot()
+	return tones
 }
 
-func syncUpstreamTones() {
-	tones := fetchUpstreamTones()
-	if len(tones) == 0 {
+func syncUpstreamTones() error {
+	dynamicSyncMu.Lock()
+	defer dynamicSyncMu.Unlock()
+	dynamicMu.Lock()
+	dynamicAttemptAt = time.Now()
+	dynamicMu.Unlock()
+	cloud := GetM365CloudClient()
+	var tones []string
+	var err error
+	if cloud == nil {
+		err = fmt.Errorf("no authorized account available for model discovery")
+	} else {
+		tones, err = cloud.DiscoverTones()
+	}
+	m365CloudClientMu.RLock()
+	defer m365CloudClientMu.RUnlock()
+	if cloud != m365CloudClient {
+		return fmt.Errorf("model discovery account changed; retry sync")
+	}
+	dynamicMu.Lock()
+	defer dynamicMu.Unlock()
+	if err != nil {
+		dynamicErr = err.Error()
+		log.Printf("model discovery: %s", dynamicErr)
+		return err
+	}
+	dynamicTones = tones
+	dynamicAt = time.Now()
+	dynamicErr = ""
+	log.Printf("synced %d account model selectors", len(tones))
+	return nil
+}
+
+func scheduleModelSync() {
+	if GetM365CloudClient() == nil {
 		return
 	}
 	dynamicMu.Lock()
-	dynamicTones = tones
-	dynamicAt = time.Now()
+	due := dynamicAttemptAt.IsZero() || time.Since(dynamicAttemptAt) > 24*time.Hour
+	if due {
+		dynamicAttemptAt = time.Now()
+	}
 	dynamicMu.Unlock()
-	log.Printf("synced %d upstream tones", len(tones))
-}
-
-func fetchUpstreamTones() []string {
-	seen := map[string]bool{}
-	for _, t := range knownUpstreamTones() {
-		seen[t] = true
+	if due {
+		go syncUpstreamTones()
 	}
-	discovered := false
-	if cloud := GetM365CloudClient(); cloud != nil {
-		for _, t := range cloud.DiscoverTones() {
-			if !seen[t] {
-				discovered = true
-			}
-			seen[t] = true
-		}
-	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	pageURL := "https://copilot.cloud.microsoft/"
-	if resp, err := client.Get(pageURL); err == nil {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		resp.Body.Close()
-		for _, bundleURL := range extractBundleURLs(string(body)) {
-			if resp2, err := client.Get(bundleURL); err == nil {
-				bundle, _ := io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
-				resp2.Body.Close()
-				for _, t := range upstreamTonePattern.FindAllString(string(bundle), -1) {
-					if !seen[t] {
-						discovered = true
-					}
-					seen[t] = true
-				}
-			}
-		}
-	}
-	if !discovered && len(seen) == len(knownUpstreamTones()) {
-		return nil
-	}
-	result := make([]string, 0, len(seen))
-	for t := range seen {
-		result = append(result, t)
-	}
-	sort.Strings(result)
-	return result
 }
 
 // toneToPublicModelSpec converts an upstream M365 tone name (for example a
@@ -275,18 +259,21 @@ func toneToPublicModelSpec(tone string) (modelSpec, bool) {
 		return modelSpec{}, false
 	}
 	switch strings.ToLower(tone) {
-	case "magic", "chat", "reasoning":
-		return modelSpec{}, false
+	case "magic":
+		return modelSpec{ID: "copilot-auto", Owner: "microsoft-365", DisplayName: "Copilot Auto", Tools: true}, true
+	case "chat":
+		return modelSpec{ID: "copilot-fast", Owner: "microsoft-365", DisplayName: "Copilot Quick Response", Tools: true}, true
+	case "reasoning":
+		return modelSpec{ID: "copilot-deep-thinking", Owner: "microsoft-365", DisplayName: "Copilot Think Deeper", Tools: true}, true
+	case "critique":
+		return modelSpec{ID: "critique", Owner: "microsoft-365", DisplayName: "Critique", Tools: true}, true
 	}
 	parts := strings.Split(tone, "_")
 	if len(parts) < 2 {
 		return modelSpec{}, false
 	}
-	// Skip *_Auto internal routing selectors and uppercase duplicate aliases
-	// (e.g. GPT_6_Sol_Reasoning when Gpt_6_Sol_Reasoning is canonical).
-	if strings.EqualFold(parts[len(parts)-1], "auto") || parts[0] == "GPT" {
-		return modelSpec{}, false
-	}
+	// Explicit Auto selectors, when returned by the account, also get their
+	// own public ID rather than being silently omitted from the catalog.
 	head := strings.ToLower(parts[0])
 	switch head {
 	case "gpt":
@@ -387,19 +374,17 @@ func dynamicToneForModel(model string) (string, bool) {
 			return raw, true
 		}
 	}
-	low := strings.ToLower(trimmed)
-	for _, tone := range liveUpstreamTones() {
-		if strings.EqualFold(tone, trimmed) {
+	return modelSelectorTone(trimmed, liveUpstreamTones())
+}
+
+func modelSelectorTone(model string, tones []string) (string, bool) {
+	for _, tone := range tones {
+		if strings.EqualFold(tone, model) {
 			return tone, true
 		}
 	}
-	for _, tone := range liveUpstreamTones() {
-		spec, ok := toneToPublicModelSpec(tone)
-		if !ok {
-			continue
-		}
-		specID := strings.ToLower(spec.ID)
-		if specID == low || specID+"-reasoning" == low {
+	for _, tone := range tones {
+		if spec, ok := toneToPublicModelSpec(tone); ok && strings.EqualFold(spec.ID, model) {
 			return tone, true
 		}
 	}
@@ -425,28 +410,32 @@ func configuredModelTone(model string, mappings []modelMapping) (string, bool) {
 }
 
 func configuredModelSpecs(mappings []modelMapping) []modelSpec {
-	models := append([]modelSpec(nil), gatewayModels...)
-	baseline := map[string]bool{}
-	for _, t := range knownUpstreamTones() {
-		baseline[strings.ToLower(t)] = true
-	}
-	for _, tone := range liveUpstreamTones() {
-		if baseline[strings.ToLower(tone)] {
-			continue
-		}
-		spec, ok := toneToPublicModelSpec(tone)
-		if !ok {
-			continue
-		}
-		exists := false
-		for i := range models {
-			if strings.EqualFold(models[i].ID, spec.ID) {
-				exists = true
-				break
+	scheduleModelSync()
+	tones, status := modelDiscoverySnapshot()
+	var models []modelSpec
+	if status.Source == "legacy" {
+		models = append(models, gatewayModels...)
+	} else {
+		// The image pipeline and explicit administrator mappings have separate
+		// sources. Chat models come only from this account's selector metadata.
+		for _, m := range gatewayModels {
+			if m.Image {
+				models = append(models, m)
 			}
 		}
-		if !exists {
-			models = append(models, spec)
+	}
+	seen := map[string]bool{}
+	for _, m := range models {
+		seen[strings.ToLower(m.ID)] = true
+	}
+	if status.Source == "account_selector" {
+		for _, tone := range tones {
+			spec, ok := toneToPublicModelSpec(tone)
+			id := strings.ToLower(spec.ID)
+			if ok && !seen[id] {
+				models = append(models, spec)
+				seen[id] = true
+			}
 		}
 	}
 	for _, mapping := range mappings {
@@ -509,6 +498,23 @@ func reasoningTone(model, effort string) (string, error) {
 	}
 	base := modelTone(model)
 	id := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasPrefix(id, "copilot-") {
+		return base, nil
+	}
+	tones, discovery := modelDiscoverySnapshot()
+	if discovery.Source == "account_selector" {
+		if observed, ok := modelSelectorTone(model, tones); ok {
+			if e != "" && e != "none" && e != "minimal" && e != "low" && strings.HasSuffix(strings.ToLower(observed), "_chat") {
+				wanted := observed[:len(observed)-4] + "Reasoning"
+				for _, t := range tones {
+					if strings.EqualFold(t, wanted) {
+						return t, nil
+					}
+				}
+			}
+			return observed, nil
+		}
+	}
 	// Explicit reasoning or pinned selector aliases are never silently downgraded
 	// or cross-routed by a generic client default reasoning_effort.
 	if strings.Contains(id, "reasoning") || strings.Contains(id, "think-deeper") ||

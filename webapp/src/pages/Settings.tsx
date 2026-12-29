@@ -28,12 +28,15 @@ const NUM_FIELDS: { key: string; id: string; label: string }[] = [
   { key: "transientThrottledCooldownSeconds", id: "fTransient", label: "Transient throttle cooldown (5-600s)" },
 ];
 
+type ModelDiscovery = { source: string; last_success?: string; last_attempt?: string; error?: string };
 type Mapping = { publicModel: string; upstreamTone: string; displayName?: string; defaultReasoningLevel?: string };
 
 export function SettingsPage({ push }: { push: (m: string, k?: "success" | "error" | "info") => void }) {
   const [v, setV] = useState<Record<string, any>>({});
   const [mappings, setMappings] = useState<Mapping[]>([]);
   const [tones, setTones] = useState<string[]>([]);
+  const [discovery, setDiscovery] = useState<ModelDiscovery | undefined>();
+  const [syncingModels, setSyncingModels] = useState(false);
   const [autoStart, setAutoStart] = useState(false);
   const [autoStartSupported, setAutoStartSupported] = useState(true);
   const [newModel, setNewModel] = useState<Mapping>({ publicModel: "", upstreamTone: "", displayName: "", defaultReasoningLevel: "medium" });
@@ -46,6 +49,8 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
       setV(s);
       setMappings(s.modelMappings ?? []);
       setTones(d.upstreamTones ?? []);
+      setDiscovery(d.modelDiscovery);
+      setNewModel(m => ({ ...m, upstreamTone: m.upstreamTone || d.upstreamTones?.[0] || "" }));
       setAutoStartSupported(d.autoStartSupported !== false);
       setAutoStart(!!d.autoStart);
     } catch (e: any) {
@@ -87,6 +92,22 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
       else if (resp?.autoStartApplied === false && resp?.autoStart === false) push(t("Auto start disabled"), "info");
     } catch (e: any) {
       push(String(e?.message ?? e), "error");
+    }
+  };
+
+  const syncModels = async () => {
+    setSyncingModels(true);
+    try {
+      const d = await api("/api/admin/models/sync", { method: "POST" });
+      const list: string[] = d.upstream_tones ?? [];
+      setTones(list);
+      setDiscovery(d.discovery);
+      setNewModel(m => ({ ...m, upstreamTone: list.includes(m.upstreamTone) ? m.upstreamTone : list[0] || "" }));
+      push(d.synced ? t("Model selectors synchronized") : d.discovery?.error || t("Model sync failed"), d.synced ? "success" : "error");
+    } catch (e: any) {
+      push(String(e?.message ?? e), "error");
+    } finally {
+      setSyncingModels(false);
     }
   };
 
@@ -178,7 +199,15 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
 
       {/* Model mappings */}
       <div className="card">
-        <div className="card-head"><span>{t("Model mappings")}</span></div>
+        <div className="card-head">
+          <span>{t("Model mappings")}</span>
+          <button className="btn btn-sm" disabled={syncingModels} onClick={syncModels}>{t(syncingModels ? "Syncing models…" : "Sync models")}</button>
+        </div>
+        <div className="card-body" style={{ fontSize: 12.5, paddingBlock: 8 }}>
+          {discovery?.source === "account_selector" ? t("Account model selector") : t("Legacy list, availability unverified")}
+          {discovery?.last_success && <> · {new Date(discovery.last_success).toLocaleString()}</>}
+          {discovery?.error && <div style={{ marginTop: 6 }}>{t("Model sync failed")} · {discovery.error}</div>}
+        </div>
         <div className="table-wrap">
           <table className="table">
             <thead>
