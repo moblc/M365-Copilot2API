@@ -15,6 +15,8 @@ services:
       M365_CONVERSATION_CACHE: /data/conversations.json
       M365_USER_SESSION_CACHE: /data/user-sessions.json
       M365_DEBUG_LOG: /data/debug-logs.jsonl
+      M365_LOG_LEVEL: "${M365_LOG_LEVEL:-info}"
+      M365_DEBUG_CAPTURE_CONTENT: "${M365_DEBUG_CAPTURE_CONTENT:-false}"
       M365_API_KEYS: /data/api-keys.json
       M365_ADMIN_PASSWORD_FILE: /data/admin-password
       M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password

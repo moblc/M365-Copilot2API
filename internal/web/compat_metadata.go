@@ -82,6 +82,15 @@ func normalizedToolChoiceMode(choice any) string {
 		return s
 	}
 	if m, ok := choice.(map[string]any); ok {
+		if m["type"] == "none" {
+			return "none"
+		}
+		if m["type"] == "allowed_tools" {
+			if m["mode"] == "required" {
+				return "required"
+			}
+			return "auto"
+		}
 		if f, ok := m["function"].(map[string]any); ok {
 			if n, ok := f["name"].(string); ok {
 				return "named:" + n

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,11 +16,14 @@ import (
 )
 
 type toolEvidence struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-	Result    string `json:"result"`
-	Failed    bool   `json:"failed"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Arguments         string           `json:"arguments"`
+	Result            string           `json:"result"`
+	Failed            bool             `json:"failed"`
+	Received          bool             `json:"received"`
+	Status            toolResultStatus `json:"status,omitempty"`
+	resultFingerprint string
 }
 
 type meteringSnapshot struct {
@@ -40,7 +44,6 @@ type agentLedger struct {
 	Metering            []meteringSnapshot `json:"metering,omitempty"`
 }
 
-var failureSignal = regexp.MustCompile(`(?im)(exit\s*(code|status)?\s*[:=]?\s*[1-9]\d*|^\s*(error|failed|failure)(?:\s|:|$)|\bexplicit\s+error\b|exception|traceback|timed?\s*out|permission denied|not found|refused)`)
 var unsupportedSuccess = regexp.MustCompile(`(?i)\b(installed|created|written|executed|ran|started|deployed|deleted|verified|completed|succeeded|successful(?:ly)?)\b`)
 
 func compactToolResult(s string, limit int) string {
@@ -55,6 +58,12 @@ func compactToolResult(s string, limit int) string {
 	tail := limit - head - 80
 	if tail < 80 {
 		tail = 80
+	}
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail > 0 && !utf8.RuneStart(s[len(s)-tail]) {
+		tail--
 	}
 	return s[:head] + fmt.Sprintf("\n... [truncated %d bytes] ...\n", len(s)-head-tail) + s[len(s)-tail:]
 }
@@ -85,11 +94,12 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 		}
 		if m.Role == "tool" {
 			if e, ok := calls[m.ToolCallID]; ok {
-				e.Result = compactToolResult(contentToString(m.Content), 4000)
-				e.Failed = !strings.HasPrefix(e.Result, "Success. Updated the following files:") && failureSignal.MatchString(e.Result)
-				if direct, shell := fileTool(e.Name); direct || shell {
-					e.Failed = e.Failed || editFailure.MatchString(e.Result)
-				}
+				raw := contentToString(m.Content)
+				e.Result = compactToolResult(raw, 4000)
+				e.Received = true
+				e.Status = classifyToolResult(m.Content, m.ToolIsError)
+				e.Failed = e.Status == toolResultFailed
+				e.resultFingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
 				calls[m.ToolCallID] = e
 			}
 		}
@@ -105,10 +115,10 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 		l.ToolRounds++
 		sig := e.Name + "\x00" + canonicalToolArguments(e.Arguments)
 		seenCall[sig]++
-		if sig == lastCallSig {
+		if sig+"\x00"+e.resultFingerprint == lastCallSig {
 			consecutiveSameCall++
 		} else {
-			lastCallSig = sig
+			lastCallSig = sig + "\x00" + e.resultFingerprint
 			consecutiveSameCall = 1
 		}
 		if seenCall[sig] >= 3 {
@@ -118,7 +128,7 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 		if consecutiveSameCall >= 5 {
 			l.StuckLoop = true
 		}
-		if e.Result == "" {
+		if !e.Received {
 			l.Pending = append(l.Pending, e)
 		} else {
 			l.Completed = append(l.Completed, e)
@@ -140,6 +150,7 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 			} else {
 				consecutiveFailureSignature = ""
 				consecutiveFailures = 0
+				l.RepeatedFailure = false
 			}
 		}
 	}
@@ -164,7 +175,7 @@ func (l agentLedger) RouterContext() string {
 		RepeatedCall bool           `json:"repeated_call"`
 	}
 	b, _ := json.Marshal(compact{l.Completed, l.Pending, l.RepeatedCall})
-	hint := "Use only this compact evidence. A completed call is final evidence; do not issue the same name and arguments again."
+	hint := "Use only this compact evidence. Completed calls have returned results (even if empty). A result marked unknown is not proof of success or failure. Avoid repeating mutations already completed; repeat reads/tests when the workspace changes or results need confirmation."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."
 	}
@@ -247,11 +258,9 @@ func (l agentLedger) CanContinue(maxRounds int) error {
 		return fmt.Errorf("tool round limit reached: %d", maxRounds)
 	}
 	if l.StuckLoop {
-		return fmt.Errorf("stuck tool loop detected: same call repeated 3+ times")
+		return fmt.Errorf("stuck tool loop detected: same call and result repeated without progress")
 	}
-	if l.RepeatedFailure {
-		return fmt.Errorf("repeated tool failure detected: %s", l.RepetitionSignature)
-	}
+
 	if len(l.Pending) > 0 {
 		return fmt.Errorf("pending tool results must be returned before another turn")
 	}
@@ -306,4 +315,58 @@ func completedCallIDs(l agentLedger) []string {
 	}
 	sort.Strings(o)
 	return o
+}
+
+// Only block an immediately repeated successful mutation; a later read or test
+// may be necessary, and an intervening change invalidates old observations.
+func filterImmediateRepeatedMutations(calls []detectedToolCall, l agentLedger) []detectedToolCall {
+	if len(l.Completed) == 0 {
+		return calls
+	}
+	last := l.Completed[len(l.Completed)-1]
+	direct, shell := fileTool(last.Name)
+	if last.Failed || (!direct && !(shell && shellMutation.MatchString(last.Arguments))) {
+		return calls
+	}
+	if last.Status != toolResultSucceeded && !editSuccess.MatchString(last.Result) {
+		return calls
+	}
+	out := calls[:0]
+	for _, c := range calls {
+		if c.Name != last.Name || canonicalToolArguments(string(c.Arguments)) != canonicalToolArguments(last.Arguments) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func filterImmediatePlannerRepeats(calls []detectedToolCall, l agentLedger) []detectedToolCall {
+	if len(l.Completed) == 0 {
+		return calls
+	}
+	last := l.Completed[len(l.Completed)-1]
+	if last.Failed {
+		return calls
+	}
+	out := calls[:0]
+	for _, c := range calls {
+		if c.Name != last.Name || canonicalToolArguments(string(c.Arguments)) != canonicalToolArguments(last.Arguments) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func filterVerifiedPatchRepeats(calls []detectedToolCall, l agentLedger) []detectedToolCall {
+	out := calls[:0]
+	for _, c := range calls {
+		var args map[string]any
+		_ = json.Unmarshal(c.Arguments, &args)
+		input, _ := args["input"].(string)
+		if (len(codexCreatedFiles(input)) > 0 || strings.Contains(input, "m365_file_check:checks")) && l.hasCompleted(c.Name, string(c.Arguments)) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }

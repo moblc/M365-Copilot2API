@@ -991,7 +991,7 @@ func cloneMessages(msgs []oaiMsg) []oaiMsg {
 func explicitKey(tenant, id string) string { return explicitUserKey(tenant, "", id) }
 
 func explicitUserKey(tenant, user, id string) string {
-	return tenant + "\x00" + user + "\x00" + id
+	return mustJSON([]string{tenant, user, id})
 }
 
 // tenantFromRequest derives a stable, non-reversible tenant identifier from the

@@ -30,7 +30,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 	// acted upon, so re-invoking those tools would duplicate work.
 	if strings.Contains(prompt, "tool_calls:") || strings.Contains(prompt, "tool[call_") {
 		rules += `
-- Completed evidence must not be repeated: tool_calls/tool[call_x] rows are prior results already delivered to the user, never re-invoke them
+- Completed evidence must not be repeated blindly: tool_calls/tool[call_x] rows are prior results already delivered to the user; repeat reads/tests only if state changed or a fresh check is necessary
 - Only start a new tool call when fresh unfinished work remains on the current request`
 	}
 	return fmt.Sprintf(`You are a tool selection assistant. Based on the user request, decide which tool to call next.
@@ -49,26 +49,42 @@ User request and evidence:
 func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {
 	text = strings.TrimSpace(text)
 	allowed := allowedToolNames(tools)
-	if fenced := fencedToolCalls(text, tools, choice); len(fenced) > 0 {
-		valid, _ := validateDetectedToolCalls(fenced, tools, choice)
-		return valid, true
+	decision := parseAgentAnswer(text, tools, choice)
+	if decision.Malformed {
+		return nil, false
 	}
-	// Do not interpret CALL_TOOL or JSON examples inside display-language
-	// fences as a second, implicit execution protocol.
-	text = fencedToolCall.ReplaceAllStringFunc(text, func(block string) string {
-		m := fencedToolCall.FindStringSubmatch(block)
-		if len(m) > 1 && languageFence[strings.ToLower(m[1])] {
-			return ""
+	if len(decision.Calls) > 0 && strings.TrimSpace(decision.Text) == "" {
+		return decision.Calls, true
+	}
+	// Compatibility with a decision-only legacy fenced response. This is not
+	// used for normal assistant text.
+	if strings.HasPrefix(text, "```") && findClosingFenceEnd(text) == len(text) {
+		if fenced := fencedToolCalls(text, tools, choice); len(fenced) > 0 {
+			valid, rejected := validateDetectedToolCalls(fenced, tools, choice)
+			if len(rejected) != 0 {
+				return nil, true
+			}
+			return valid, true
 		}
-		return block
-	})
+	}
+	// The dedicated router is a decision-only channel. Reject mixed prose and
+	// Markdown examples instead of searching them for a call.
+	if blocks := agentBlocks(text); len(blocks) > 0 {
+		return nil, false
+	}
 	// Try the natural language format first: CALL_TOOL: name({...}) on any line.
 	var callToolOut []detectedToolCall
+	callLineCount := 0
 	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.Trim(strings.TrimSpace(rawLine), "`*")
-		if !strings.HasPrefix(strings.ToUpper(line), "CALL_TOOL:") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
 		}
+		if !strings.HasPrefix(strings.ToUpper(line), "CALL_TOOL:") {
+			callToolOut = nil
+			break
+		}
+		callLineCount++
 		parts := strings.SplitN(line, ":", 2)
 		if len(parts) != 2 {
 			continue
@@ -76,7 +92,7 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 		rest := strings.TrimSpace(parts[1])
 		start := strings.Index(rest, "(")
 		end := strings.LastIndex(rest, ")")
-		if start > 0 && end > start {
+		if start > 0 && end > start && end == len(rest)-1 {
 			rawName := strings.TrimSpace(rest[:start])
 			name, ok := resolveDeclaredToolName(rawName, allowed)
 			if !ok {
@@ -99,22 +115,24 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 			}
 		}
 	}
-	if len(callToolOut) > 0 {
+	if callLineCount > 0 && len(callToolOut) == callLineCount {
 		return callToolOut, true
 	}
-	if strings.Contains(strings.ToUpper(text), "NO_TOOL_NEEDED") {
+	if strings.EqualFold(text, "NO_TOOL_NEEDED") {
 		return nil, true
 	}
-	if calls, ok := extractToolCalls(text, tools, choice); ok {
-		valid, _ := validateDetectedToolCalls(calls, tools, choice)
-		return valid, true
+	if strings.HasPrefix(text, "<") && strings.HasSuffix(text, ">") {
+		if calls, ok := extractToolCalls(text, tools, choice); ok {
+			valid, rejected := validateDetectedToolCalls(calls, tools, choice)
+			if len(rejected) != 0 {
+				return nil, true
+			}
+			return valid, true
+		}
 	}
-	// Fallback: try the old JSON format
-	if i := strings.Index(text, "```"); i >= 0 {
-		text = strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(text[i+3:], "```"), "json"))
-	}
-	start, end := strings.Index(text, "{"), strings.LastIndex(text, "}")
-	if start < 0 || end <= start {
+	// Pure JSON only; never extract a substring from ordinary prose.
+	start, end := 0, len(text)-1
+	if end < 1 || text[0] != '{' || text[end] != '}' {
 		return nil, false
 	}
 	var probe map[string]json.RawMessage
@@ -156,7 +174,7 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 			normalizeToolArgsForSchema(args, fn)
 		}
 		if fn == nil || !toolChoiceAllows(choice, name) || schemaValid(args, fn) != nil {
-			continue
+			return nil, true
 		}
 		b, _ := json.Marshal(args)
 		out = append(out, detectedToolCall{ID: callID(name, string(b), i), Type: toolType(name, tools), Name: name, Arguments: b})
@@ -179,27 +197,33 @@ func resolveToolDecision(text string, native []detectedToolCall, res chathub.Res
 		}
 	}
 	calls, rejected := validateDetectedToolCalls(native, tools, choice)
+	decision := parseAgentAnswer(text, tools, choice)
 	if len(calls) == 0 {
-		raw := fencedToolCalls(text, tools, choice)
-		if len(raw) == 0 {
-			raw, _ = parseModelToolDecision(text, tools, choice)
-		}
 		var invalid []rejectedToolCall
-		calls, invalid = validateDetectedToolCalls(raw, tools, choice)
+		calls, invalid = validateDetectedToolCalls(decision.Calls, tools, choice)
 		rejected = append(rejected, invalid...)
 	}
-	if turn.codexChecked {
-		calls = filterCompletedCalls(calls, ledger)
+	if decision.Malformed {
+		rejected = append(rejected, rejectedToolCall{Reason: "incomplete or malformed explicit call"})
 	}
+	if len(rejected) > 0 {
+		// Do not dispatch a partial batch.
+		calls = nil
+	}
+	if turn.codexChecked {
+		calls = filterVerifiedPatchRepeats(calls, ledger)
+	}
+	calls = filterImmediateRepeatedMutations(calls, ledger)
 	calls, failedRepeats := filterSyntaxFailedCalls(calls, ledger)
 	if len(calls) > 0 {
 		return calls, res, false
 	}
-	if turn.shouldReplan(text, len(rejected)+failedRepeats, choice) || (failedRepeats > 0 && !turn.denied && !isContentPolicyBlock(text)) {
+	if turn.shouldReplan(text, len(rejected)+failedRepeats, choice) || ((decision.Malformed || len(rejected) > 0 || failedRepeats > 0) && !turn.denied && normalizedToolChoiceMode(choice) != "none" && !isContentPolicyBlock(text)) {
 		if retry, err := plan(); err == nil {
 			raw, _ := parseModelToolDecision(retry.Text, tools, choice)
 			calls, _ = validateDetectedToolCalls(raw, tools, choice)
-			calls = filterCompletedCalls(calls, ledger)
+			calls = filterImmediatePlannerRepeats(calls, ledger)
+			calls, _ = filterSyntaxFailedCalls(calls, ledger)
 			if len(calls) > 0 {
 				return calls, retry, false
 			}

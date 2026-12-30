@@ -309,6 +309,9 @@ func toolChoiceRequiresCall(choice any) bool {
 		return mode == "required"
 	}
 	if selection, ok := choice.(map[string]any); ok {
+		if selection["type"] == "allowed_tools" {
+			return selection["mode"] == "required"
+		}
 		if function, ok := selection["function"].(map[string]any); ok {
 			name, _ := function["name"].(string)
 			return name != ""
@@ -327,6 +330,25 @@ func toolChoiceAllows(choice any, name string) bool {
 		return s != "none" && (s != "required" || name != "")
 	}
 	if m, ok := choice.(map[string]any); ok {
+		if m["type"] == "allowed_tools" {
+			items, _ := m["tools"].([]any)
+			for _, raw := range items {
+				if t, ok := raw.(map[string]any); ok {
+					if n, _ := t["name"].(string); n == name {
+						return true
+					}
+					if fn, ok := t["function"].(map[string]any); ok {
+						if n, _ := fn["name"].(string); n == name {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		if m["type"] == "none" {
+			return false
+		}
 		if f, ok := m["function"].(map[string]any); ok {
 			n, _ := f["name"].(string)
 			return n == name

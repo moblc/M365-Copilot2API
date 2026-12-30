@@ -827,6 +827,9 @@ func (s *Server) validAPIKey(r *http.Request) bool {
 
 func jsonOut(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	if sink, ok := w.(agentJSONReceiver); ok && sink.ReceiveAgentJSON(v) {
+		return
+	}
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		log.Printf("[jsonOut] encode error: %v", err)
 	}
@@ -2251,6 +2254,7 @@ type oaiMsg struct {
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
 	ToolCalls        []map[string]any `json:"tool_calls,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolIsError      *bool            `json:"is_error,omitempty"`
 }
 
 type oaiReq struct {
@@ -2392,7 +2396,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 		}
 	}
 	reqScenario, reqLicense := effectiveScenarioAndLicense(body.Model, tone, cfg.Scenario, cfg.LicenseType)
-	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: reqLicense, Scenario: reqScenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory, DisableCodeInterpreter: len(body.Tools) > 0}
+	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: reqLicense, Scenario: reqScenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory, DisableCodeInterpreter: len(body.Tools) > 0 || ledger.ToolRounds > 0}
 	if planningMode == "native" && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 		req.Tools = body.Tools
 		req.ToolChoice = body.ToolChoice
@@ -2439,15 +2443,6 @@ func replayAnswerRequest(req chathub.Request, fullPrompt string, attachments []c
 }
 
 func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
-	requestID := requestIDFrom(r)
-	if requestID == "" {
-		requestID = uuid.NewString()
-	}
-	startedAt := time.Now()
-	log.Printf("[req-trace] id=%s stage=http_start stream=%t", requestID, r.URL.Query().Get("stream") == "true")
-	defer func() {
-		log.Printf("[req-trace] id=%s stage=http_return total_ms=%d", requestID, time.Since(startedAt).Milliseconds())
-	}()
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
@@ -2463,6 +2458,23 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json")
 		return
 	}
+	s.serveAgent(w, r, body, len(raw))
+}
+
+func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, body oaiReq, rawBytes int) {
+	if len(body.Messages) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages required")
+		return
+	}
+	requestID := requestIDFrom(r)
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+	startedAt := time.Now()
+	log.Printf("[req-trace] id=%s stage=http_start stream=%t", requestID, r.URL.Query().Get("stream") == "true")
+	defer func() {
+		log.Printf("[req-trace] id=%s stage=http_return total_ms=%d", requestID, time.Since(startedAt).Milliseconds())
+	}()
 	// Captured before any sticky mechanism (session key, user session, session
 	// resolver, context affinity) fills body.AccountID, so a later routing
 	// failure can tell an explicit client choice from an automatic binding.
@@ -2488,10 +2500,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", toneErr.Error())
 		return
 	}
+	if s.settings == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "gateway is not initialized")
+		return
+	}
+	setEffectiveReasoningHeaders(w, body.Model, tone)
 	normalizeLegacyTools(&body)
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
-	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
+	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), rawBytes)
 	if err := validateToolConversation(body.Messages); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "tool_protocol_error", err.Error())
 		return
@@ -2500,11 +2517,22 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// A previous user turn cannot confirm a new request, even for the same file.
 	active := activeMessages(body.Messages)
 	activeLedger := buildAgentLedger(active)
+	for _, e := range activeLedger.Completed {
+		appendAgentTrace(r.Context(), "tool.result", map[string]any{"call_id": e.ID, "name": e.Name, "status": e.Status, "received": e.Received, "result_bytes": len(e.Result)})
+	}
+	appendAgentTrace(r.Context(), "request.normalized", map[string]any{"model": body.Model, "tone": tone, "messages": len(body.Messages), "tools": len(body.Tools), "rounds": activeLedger.ToolRounds})
+
 	if err := activeLedger.CanContinue(maxToolRounds()); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "tool_round_limit", "message": err.Error(), "completed_calls": len(activeLedger.Completed)}})
-		return
+		if len(activeLedger.Pending) > 0 {
+			writeOpenAIError(w, http.StatusBadRequest, "tool_protocol_error", err.Error())
+			return
+		}
+		// Stop dispatching, but allow a final response using actual evidence.
+		// A transport failure here invites clients to replay the same tool turn.
+		body.Tools = nil
+		body.ToolChoice = "none"
+		body.Messages = append(body.Messages, oaiMsg{Role: "developer", Content: "The tool execution budget has been reached or no progress is being made. No more tools are available for this turn. Summarize completed work and remaining blockers honestly, without claiming unverified changes."})
+		log.Printf("[tool-budget] id=%s stopped: %s", requestID, err.Error())
 	}
 	// Context budget sliding window: B = ContextWindow - MaxOutput - 512, atom-aware.
 	cfgBudget := s.settings.get()
@@ -2561,7 +2589,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// same key can never resume each other's upstream conversation.
 	sessionKey := scopedSessionKeyWithUser(r, body.User, body.SessionKey)
 	if sessionKey != "" {
-		if v, ok := s.sessions.get(sessionKey); ok {
+		if v, ok := s.sessions.get(sessionKey); ok && (!explicitAccount || body.AccountID == v.AccountID) {
 			body.AccountID = firstNonEmpty(body.AccountID, v.AccountID)
 			body.ConversationID = firstNonEmpty(body.ConversationID, v.ConversationID)
 			body.SessionID = firstNonEmpty(body.SessionID, v.SessionID)
@@ -2585,8 +2613,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		clientExplicitAlias = ""
 		log.Printf("[temp-session] copilot_temp_session=true, clearing conversation/session for one-shot request")
 	}
-	statelessImplicit := !tempSession && s.implicitSessionReuseDisabled() && clientExplicitAlias == "" && sessionKey == ""
+	statelessImplicit := !tempSession && shouldIsolateAgentSession(s.implicitSessionReuseDisabled(), len(body.Tools) > 0 || activeLedger.ToolRounds > 0, clientExplicitAlias, sessionKey)
 	ephemeralTurn := tempSession || statelessImplicit
+	disableMemory = disableMemory || statelessImplicit
 	answerPrompt := prompt
 	fullAttachments := body.Attachments
 	resolvedConversationID := ""
@@ -2607,6 +2636,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// strings directly to M365: allocate a fresh gateway UUID instead.
 			body.ConversationID = ""
 			body.SessionID = ""
+		} else if explicitAccount && resolved.AccountID != "" && resolved.AccountID != body.AccountID {
+			release(true)
+			body.ConversationID, body.SessionID = "", ""
 		} else if resolved.AccountID != "" && !s.accountUsable(resolved.AccountID) {
 			// The matched session is pinned to an account that is no longer
 			// usable; drop the dead binding and start fresh on a healthy account.
@@ -2648,7 +2680,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		body.ConversationID = ""
 		body.SessionID = ""
 	}
-	if body.AccountID == "" && s.contextAffinity != nil && !tempSession {
+	if body.AccountID == "" && s.contextAffinity != nil && !ephemeralTurn {
 		if affID, ok := s.contextAffinity.Resolve(s, r, &body); ok && affID != "" {
 			body.AccountID = affID
 			log.Printf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), explicitSessionHeader(r))
@@ -2787,11 +2819,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return plan, err
 		})
 		if len(calls) == 0 {
+			appendAgentTrace(r.Context(), "tool.decision", map[string]any{"calls": 0, "invalid": invalid})
 			return nil, result, invalid
 		}
 		calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
 		if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 			calls = calls[:1]
+		}
+		for _, c := range calls {
+			appendAgentTrace(r.Context(), "tool.dispatched", map[string]any{"call_id": c.ID, "name": c.Name, "type": c.Type, "argument_bytes": len(c.Arguments)})
 		}
 		return calls, result, invalid
 	}
@@ -2821,11 +2857,18 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sw := newSSEWriter(w, flusher)
+		holdAnswer := (len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none") || fileTurn.needsVerification()
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		keepaliveDone := make(chan struct{})
-		defer close(keepaliveDone)
+		var keepaliveWG sync.WaitGroup
+		keepaliveWG.Add(1)
+		defer func() {
+			close(keepaliveDone)
+			keepaliveWG.Wait()
+		}()
 		go func() {
+			defer keepaliveWG.Done()
 			for {
 				select {
 				case <-keepaliveDone:
@@ -2835,7 +2878,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if sw.isCommitted() {
+					if sw.isCommitted() || holdAnswer || isDirectAgentWriter(w) {
 						_ = sw.raw(": keepalive\n\n")
 					}
 				}
@@ -2859,18 +2902,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			emittedAssistantText.WriteString(part)
-			delta := map[string]any{"content": part}
-			if first {
-				delta["role"] = "assistant"
-				first = false
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			if err := sw.data(mustJSON(chunk)); err != nil {
-				return err
-			}
-			return nil
+			err := sw.agent(id, model, time.Now().Unix(), agentEvent{Role: first, Content: part})
+			first = false
+			return err
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
+		reasoningSeen := false
 		emitReasoning := func(part string) error {
 			if part == "" {
 				return nil
@@ -2878,19 +2915,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
-			delta := map[string]any{"reasoning_content": part}
-			if first {
-				delta["role"] = "assistant"
-				first = false
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			return sw.data(mustJSON(chunk))
+			err := sw.agent(id, model, time.Now().Unix(), agentEvent{Role: first, Reasoning: part})
+			first = false
+			return err
 		}
 		// Don't stream a speculative success message while a file edit is
 		// awaiting evidence or the model can still return a tool call.
-		holdAnswer := fileTurn.needsVerification() || (len(toolMaps) > 0 && toolChoiceRequiresCall(body.ToolChoice))
+
 		onEvent := func(ev chathub.StreamEvent) error {
 			if ev.Kind == "reasoning" {
+				reasoningSeen = reasoningSeen || ev.Text != ""
 				return emitReasoning(reasoningFilter.Push(ev.Text))
 			}
 			if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
@@ -2904,22 +2938,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if holdAnswer {
 				return nil
 			}
-			// Hold back only a fence that is a real tool call; an ordinary code
-			// block or prose is released immediately and in order so the user
-			// sees step-by-step streaming output.
-			hold := func(fence string) bool {
-				return isToolProtocolText(fence, toolMaps, body.ToolChoice)
-			}
-			emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
-			if err := emitText(emitted); err != nil {
-				return err
-			}
-			pending.Reset()
-			pending.WriteString(held)
-			return nil
+			return emitText(ev.Text)
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
-		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !reasoningSeen && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
 			abortSessionLease()
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
@@ -2947,7 +2969,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					succeeded = true
 					break
 				}
-				if isThrottledForFailover(err2) {
+				if isThrottledForFailover(err2) && text.Len() == 0 && len(streamedTools) == 0 && !reasoningSeen {
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
 					err = err2
 					continue
@@ -2969,7 +2991,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-		} else if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
+		} else if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !reasoningSeen && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
 			abortSessionLease()
 			originalErr := err
 			next, nerr := s.nextHealthyAccount(acc.ID)
@@ -3044,7 +3066,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		if text.Len() == 0 && strings.TrimSpace(res.Text) != "" {
 			text.WriteString(res.Text)
-			pending.WriteString(res.Text)
+			if !holdAnswer {
+				pending.WriteString(res.Text)
+			}
 		}
 		fullCandidateText := text.String()
 		if len(res.Text) > len(fullCandidateText) {
@@ -3062,6 +3086,19 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(calls) > 0 {
+			if holdAnswer {
+				prose := parseAgentAnswer(fullCandidateText, toolMaps, body.ToolChoice).Text
+				if err := emitText(strings.TrimSpace(prose)); err != nil {
+					return
+				}
+			}
+			if flushed := identityFilter.Flush(); flushed != "" {
+				emittedAssistantText.WriteString(flushed)
+				if err := sw.agent(id, model, time.Now().Unix(), agentEvent{Role: first, Content: flushed}); err != nil {
+					return
+				}
+				first = false
+			}
 			if flushedReasoning := reasoningFilter.Flush(); flushedReasoning != "" {
 				_ = emitReasoning(flushedReasoning)
 			}
@@ -3074,16 +3111,20 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}())
 			// The stream already forwarded reasoning deltas from the first response.
 			toolResult.Reasoning = ""
-			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult)
+			if err := writeToolStream(sw, id, model, first, body.shouldSendStreamUsage(), calls, toolResult); err != nil {
+				if ephemeralTurn {
+					s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
+				}
+				return
+			}
+			assistantMsg := oaiMsg{
+				Role: "assistant", Content: emittedAssistantText.String(),
+				ToolCalls: detectedCallsToOAIMap(calls), ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
+			}
 			if ephemeralTurn {
+				s.recordAgentUsage(acc, &body, r, assistantMsg, EstimateTokens(answerPrompt), 0, startedAt)
 				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
 			} else {
-				assistantMsg := oaiMsg{
-					Role:             "assistant",
-					Content:          emittedAssistantText.String(),
-					ToolCalls:        detectedCallsToOAIMap(calls),
-					ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
-				}
 				s.commitSessionTurn(acc, &body, r, res, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, answerPrompt, startedAt)
 				sessionCommitted = true
 			}
@@ -3091,7 +3132,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		finalText := pending.String()
 		if holdAnswer {
-			finalText = fileTurn.checkedAnswer(fullCandidateText)
+			finalText = fileTurn.checkedAnswer(parseAgentAnswer(fullCandidateText, toolMaps, body.ToolChoice).Text)
 		}
 		if err := emitText(finalText); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
@@ -3099,30 +3140,33 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		if flushed := identityFilter.Flush(); flushed != "" {
 			emittedAssistantText.WriteString(flushed)
-			delta := map[string]any{"content": flushed}
-			if first {
-				delta["role"] = "assistant"
-				first = false
+			if err := sw.agent(id, model, time.Now().Unix(), agentEvent{Role: first, Content: flushed}); err != nil {
+				return
 			}
-			_ = sw.data(mustJSON(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}))
+			first = false
 		}
 		if err := emitReasoning(reasoningFilter.Flush()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write_reasoning err=%v", requestID, err)
 			return
 		}
-		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}}
+		extra := map[string]any{}
 		if res.Throttling != nil {
-			finishChunk["x_m365_throttling"] = res.Throttling
+			extra["x_m365_throttling"] = res.Throttling
 		}
 		if len(res.Scores) > 0 {
-			finishChunk["x_m365_scores"] = res.Scores
+			extra["x_m365_scores"] = res.Scores
 		}
-		_ = sw.data(mustJSON(finishChunk))
-		_ = sw.data("[DONE]")
+		if err := sw.agent(id, model, time.Now().Unix(), agentEvent{Finish: "stop", Extra: extra}); err != nil {
+			return
+		}
+		if err := sw.agentDone(); err != nil {
+			return
+		}
 		if res.Timestamps.RequestSent != "" {
 			_ = sw.raw(": m365-metrics " + mustJSON(res.Timestamps) + "\n\n")
 		}
 		if ephemeralTurn {
+			s.recordAgentUsage(acc, &body, r, oaiMsg{Role: "assistant", Content: emittedAssistantText.String()}, EstimateTokens(answerPrompt), 0, startedAt)
 			s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
 		} else {
 			storedText := emittedAssistantText.String()
@@ -3149,295 +3193,92 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text
 	var res chathub.Result
-	// NOTE: streaming is fully handled by the earlier `if body.Stream` branch,
-	// which always returns before reaching here, so this duplicate stream
-	// branch is unreachable. Do not add new streaming logic here — the live
-	// path is the one above (issue #83 reasoning streaming was fixed there).
-	if body.Stream {
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
-			return
+	res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
+	if IsEmptyCompletion(err) && !strings.EqualFold(tone, "magic") {
+		log.Printf("[tone-fallback] tone=%q returned empty, retrying with magic", tone)
+		magicReq := answerReq
+		magicReq.Tone = "magic"
+		if res2, err2 := s.chatWithAccount(ctx, acc.ID, account, magicReq); err2 == nil && res2.Text != "" {
+			res = res2
+			err = nil
 		}
-		id := "chatcmpl-" + uuid.NewString()
-		model := firstNonEmpty(body.Model, "m365-copilot")
-		firstDelta := true
-		sw2 := newSSEWriter(w, flusher)
-		writeChunk := func(delta map[string]any) error {
-			if err := r.Context().Err(); err != nil {
-				return err
-			}
-			// The first SSE chunk must carry the assistant role; subsequent
-			// chunks carry content or reasoning deltas.
-			if firstDelta {
-				firstDelta = false
-				withRole := map[string]any{"role": "assistant", "content": nil}
-				for k, v := range delta {
-					withRole[k] = v
-				}
-				delta = withRole
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": delta}}}
-			return sw2.data(mustJSON(chunk))
-		}
-		contentFilter := newPublicIdentityStreamFilter(firstNonEmpty(body.Model, defaultPublicModelName))
-		reasoningFilter := newPublicReasoningStreamFilter()
-		streamedContentLen := 0
-		onDelta := func(content string) error {
-			if content = contentFilter.Push(content); content != "" {
-				streamedContentLen += len(content)
-				return writeChunk(map[string]any{"content": content})
-			}
-			return nil
-		}
-		onReasoning := func(reasoning string) error {
-			if reasoning = reasoningFilter.Push(reasoning); reasoning != "" {
-				return writeChunk(map[string]any{"reasoning_content": reasoning})
-			}
-			return nil
-		}
-		res, err = s.chatWithAccountReasoning(ctx, acc.ID, account, answerReq, onDelta, onReasoning)
-		if err != nil && !sw2.isCommitted() && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
-			tried := map[string]bool{acc.ID: true}
-			attempted := []string{acc.ID}
-			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			for {
-				next, ok := s.nextHealthyExcluding(tried)
-				if !ok {
-					break
-				}
-				tried[next.ID] = true
-				attempted = append(attempted, next.ID)
-				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-				res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning)
-				cancel2()
-				if err2 == nil {
-					s.accountPool.MarkSuccess(next.ID)
-					res = res2
-					acc = next
-					err = nil
-					break
-				}
-				if isThrottledForFailover(err2) {
-					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					err = err2
-					acc = next
-					continue
-				}
-				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(next.ID)
-				}
-				err = err2
-				acc = next
-				break
-			}
-			if err != nil && isThrottledForFailover(err) {
-				if _, ok := s.nextHealthyExcluding(tried); !ok {
-					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有账号均触发限流，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
-					_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
-					return
-				}
-			}
-		} else if err != nil && !sw2.isCommitted() && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
-			originalErr := err
-			next, nerr := s.nextHealthyAccount(acc.ID)
-			if nerr == nil {
-				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-				defer cancel2()
-				if res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning); err2 == nil {
-					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
-					s.accountPool.MarkSuccess(next.ID)
-					res = res2
-					acc = next
-					err = nil
-				} else {
-					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
-					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
-					err = err2
-				}
-			}
-		}
-		if err == nil {
-			if content := contentFilter.Flush(); content != "" {
-				streamedContentLen += len(content)
-				if writeErr := writeChunk(map[string]any{"content": content}); writeErr != nil {
-					return
-				}
-			}
-			if reasoning := reasoningFilter.Flush(); reasoning != "" {
-				if writeErr := writeChunk(map[string]any{"reasoning_content": reasoning}); writeErr != nil {
-					return
-				}
-			}
-			res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
-			if fallback := streamFinalResultFallback(streamedContentLen, res.Text); fallback != "" {
-				if writeErr := writeChunk(map[string]any{"content": fallback}); writeErr != nil {
-					return
-				}
-				streamedContentLen += len(fallback)
-			}
-			res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
-			s.accountPool.MarkSuccess(acc.ID)
-			if res.Throttling != nil && s.accountPool != nil {
-				s.accountPool.UpdateThrottling(acc.ID, res.Throttling)
-				s.logThrottlingWarning(acc.ID, res.Throttling)
-			}
-			if isContentPolicyBlock(res.Text) {
-				log.Printf("[content-policy] M365 blocked the request (reasoning stream), sending error")
-				s.accountPool.MarkFailure(acc.ID, chathub.ErrOffensiveContent, s.getRateLimitCooldown())
-				_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "M365 content policy blocked this request; try again or switch account", "code": "upstream_content_blocked"}})+"\n\n")
-				_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+	}
+	if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+		abortSessionLease()
+		tried := map[string]bool{acc.ID: true}
+		attempted := []string{acc.ID}
+		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+		for {
+			next, ok := s.nextHealthyExcluding(tried)
+			if !ok {
+				s.writeFailoverExhausted(w, attempted)
 				return
 			}
-			if isImageLimitNotice(res.Text) {
-				if s.accountPool != nil {
+			tried[next.ID] = true
+			attempted = append(attempted, next.ID)
+			failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
+			ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+			res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
+			cancel2()
+			if err2 == nil {
+				s.accountPool.MarkSuccess(next.ID)
+				res = res2
+				acc = next
+				err = nil
+				break
+			}
+			if isThrottledForFailover(err2) {
+				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+				err = err2
+				acc = next
+				continue
+			}
+			s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+			if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
+				s.accountPool.MarkImageLimited(next.ID)
+			}
+			err = err2
+			acc = next
+			break
+		}
+		if err != nil && isThrottledForFailover(err) {
+			if _, ok := s.nextHealthyExcluding(tried); !ok {
+				s.writeFailoverExhausted(w, attempted)
+				return
+			}
+		}
+	} else if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
+		abortSessionLease()
+		originalErr := err
+		next, nerr := s.nextHealthyAccount(acc.ID)
+		if nerr == nil {
+			failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
+			ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+			defer cancel2()
+			res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
+			if err2 == nil {
+				s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
+				if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
 					s.accountPool.MarkImageLimited(acc.ID)
 				}
-			}
-		} else {
-			log.Printf("[req-trace] id=%s stage=stream_error err=%v", requestID, err)
-			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-				s.accountPool.MarkImageLimited(acc.ID)
-			}
-			if convReused {
-				s.invalidateConvCache(acc.ID, convCacheModel)
-			}
-			msg := upstreamError(err)
-			if IsRateLimited(err) {
-				msg = "upstream is rate limiting; try again shortly"
-			}
-			if errors.Is(err, chathub.ErrOffensiveContent) {
-				msg = "M365 content policy flagged this request as offensive"
-			}
-			msg = sanitizePublicInternalText(msg)
-			if !sw2.isCommitted() {
-				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
-				return
-			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
-		}
-		pt := EstimateTokens(prompt)
-		ct := EstimateTokens(res.Text)
-		log.Printf("[usage] stream id=%s pt=%d ct=%d res.Text=%d", id, pt, ct, len(res.Text))
-		if err == nil && ct == 0 {
-			_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "upstream returned empty completion; the requested model may be unavailable for this tenant", "code": "upstream_error"}})+"\n\n")
-		}
-		finish := "stop"
-		if err != nil {
-			finish = "error"
-		}
-		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
-		if res.Throttling != nil {
-			usageChunk["x_m365_throttling"] = res.Throttling
-		}
-		if len(res.Scores) > 0 {
-			usageChunk["x_m365_scores"] = res.Scores
-		}
-		_ = sw2.data(mustJSON(usageChunk))
-		_ = sw2.data("[DONE]")
-		if res.Timestamps.RequestSent != "" {
-			_ = sw2.raw(": m365-metrics " + mustJSON(res.Timestamps) + "\n\n")
-		}
-	} else {
-		res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
-		if IsEmptyCompletion(err) && !strings.EqualFold(tone, "magic") {
-			log.Printf("[tone-fallback] tone=%q returned empty, retrying with magic", tone)
-			magicReq := answerReq
-			magicReq.Tone = "magic"
-			if res2, err2 := s.chatWithAccount(ctx, acc.ID, account, magicReq); err2 == nil && res2.Text != "" {
+				s.accountPool.MarkSuccess(next.ID)
 				res = res2
+				acc = next
 				err = nil
-			}
-		}
-		if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
-			abortSessionLease()
-			tried := map[string]bool{acc.ID: true}
-			attempted := []string{acc.ID}
-			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			for {
-				next, ok := s.nextHealthyExcluding(tried)
-				if !ok {
-					s.writeFailoverExhausted(w, attempted)
-					return
-				}
-				tried[next.ID] = true
-				attempted = append(attempted, next.ID)
-				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
-				cancel2()
-				if err2 == nil {
-					s.accountPool.MarkSuccess(next.ID)
-					res = res2
-					acc = next
-					err = nil
-					break
-				}
-				if isThrottledForFailover(err2) {
-					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					err = err2
-					acc = next
-					continue
+			} else {
+				s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
+				if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
+					s.accountPool.MarkImageLimited(acc.ID)
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
 				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
 					s.accountPool.MarkImageLimited(next.ID)
 				}
 				err = err2
-				acc = next
-				break
-			}
-			if err != nil && isThrottledForFailover(err) {
-				if _, ok := s.nextHealthyExcluding(tried); !ok {
-					s.writeFailoverExhausted(w, attempted)
-					return
-				}
-			}
-		} else if err != nil && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
-			abortSessionLease()
-			originalErr := err
-			next, nerr := s.nextHealthyAccount(acc.ID)
-			if nerr == nil {
-				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-				defer cancel2()
-				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
-				if err2 == nil {
-					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
-					s.accountPool.MarkSuccess(next.ID)
-					res = res2
-					acc = next
-					err = nil
-				} else {
-					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
-					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
-					err = err2
-				}
 			}
 		}
 	}
+
 	if err != nil {
 		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
 		if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
@@ -3456,20 +3297,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	s.accountPool.MarkSuccess(acc.ID)
 	s.applyResultMetering(acc.ID, res)
-	if body.Stream {
-		if ephemeralTurn {
-			s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
-		} else {
-			assistantMsg := oaiMsg{
-				Role:             "assistant",
-				Content:          sanitizePublicAssistantTextForModel(res.Text, body.Model),
-				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
-			}
-			s.commitSessionTurn(acc, &body, r, res, assistantMsg, clientExplicitAlias, sessionKey, convCacheModel, tone, prompt, startedAt)
-			sessionCommitted = true
-		}
-		return
-	}
 
 	model := body.Model
 	if model == "" {
@@ -3478,6 +3305,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	id := "chatcmpl-" + uuid.NewString()
 	commitNonStream := func(finalRes chathub.Result, assistantMsg oaiMsg) {
 		if ephemeralTurn {
+			s.recordAgentUsage(acc, &body, r, assistantMsg, EstimateTokens(answerPrompt), 0, startedAt)
 			s.dropTransientConversationForAccount(acc.ID, finalRes.ConversationID)
 			return
 		}
@@ -3502,15 +3330,13 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(calls) > 0 {
-		commitNonStream(res, oaiMsg{Role: "assistant", Content: "", ToolCalls: detectedCallsToOAIMap(calls), ReasoningContent: sanitizePublicReasoningText(res.Reasoning)})
-		_ = writeToolResponse(w, id, model, false, body.shouldSendStreamUsage(), calls, toolResult)
+		prose := strings.TrimSpace(parseAgentAnswer(res.Text, toolMaps, body.ToolChoice).Text)
+		prose = sanitizePublicAssistantTextForModel(prose, body.Model)
+		commitNonStream(res, oaiMsg{Role: "assistant", Content: prose, ToolCalls: detectedCallsToOAIMap(calls), ReasoningContent: sanitizePublicReasoningText(res.Reasoning)})
+		_ = writeToolResponseWithText(w, id, model, false, body.shouldSendStreamUsage(), calls, toolResult, prose)
 		return
 	}
-	if fileTurn.needsVerification() {
-		res.Text = fileTurn.checkedAnswer(res.Text)
-	} else if len(toolMaps) > 0 && !completionEvidenceAllows(res.Text, activeLedger) {
-		res.Text = "I cannot confirm completion because no matching tool results were returned. No external action has been verified."
-	}
+	res.Text = fileTurn.checkedAnswer(parseAgentAnswer(res.Text, toolMaps, body.ToolChoice).Text)
 	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)
 	res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
 	res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
@@ -3522,64 +3348,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		Content:          res.Text,
 		ReasoningContent: res.Reasoning,
 	})
-	log.Printf("[debug] res.Text bytes=%d content=%q", len(res.Text), res.Text)
+	log.Printf("[req-trace] id=%s stage=answer_complete bytes=%d", requestID, len(res.Text))
 	created := time.Now().Unix()
-
-	if body.Stream {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
-			return
-		}
-		sw3 := newSSEWriter(w, flusher)
-		ticker3 := time.NewTicker(15 * time.Second)
-		defer ticker3.Stop()
-		keepaliveDone3 := make(chan struct{})
-		defer close(keepaliveDone3)
-		go func() {
-			for {
-				select {
-				case <-keepaliveDone3:
-					return
-				case <-r.Context().Done():
-					return
-				case <-ticker3.C:
-					_ = sw3.raw(": keepalive\n\n")
-				}
-			}
-		}()
-		// one-shot "stream" — emit full content then done
-		chunk := map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index": 0,
-				"delta": map[string]any{"role": "assistant", "content": res.Text},
-			}},
-		}
-		b, _ := json.Marshal(chunk)
-		_ = sw3.data(string(b))
-		pt := EstimateTokens(prompt)
-		ct := EstimateTokens(res.Text)
-		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
-		if res.Throttling != nil {
-			usageChunk["x_m365_throttling"] = res.Throttling
-		}
-		if len(res.Scores) > 0 {
-			usageChunk["x_m365_scores"] = res.Scores
-		}
-		_ = sw3.data(mustJSON(usageChunk))
-		_ = sw3.data("[DONE]")
-		if res.Timestamps.RequestSent != "" {
-			_ = sw3.raw(": m365-metrics " + mustJSON(res.Timestamps) + "\n\n")
-		}
-		return
-	}
 
 	content := any(res.Text)
 	if len(res.Images) > 0 {
@@ -3645,7 +3415,7 @@ func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.
 			Time:         time.Now(),
 			APIKeyPrefix: extractAPIKey(r),
 			Model:        model,
-			Endpoint:     "/v1/chat/completions",
+			Endpoint:     agentUsageEndpoint(r),
 			InputTokens:  inputTokens,
 			OutputTokens: outputTokens,
 			DurationMs:   time.Since(startedAt).Milliseconds(),
@@ -3676,21 +3446,10 @@ func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.
 		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
 		return
 	}
-	chunk := map[string]any{
-		"id":      id,
-		"object":  "chat.completion.chunk",
-		"created": created,
-		"model":   model,
-		"choices": []map[string]any{{
-			"index":         0,
-			"delta":         map[string]any{"role": "assistant", "content": answer},
-			"finish_reason": nil,
-		}},
-	}
-	_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n")
-	finish := map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": usage}
-	_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(finish)+"\n\n")
-	_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+	sw := newSSEWriter(w, flusher)
+	_ = sw.agent(id, model, created, agentEvent{Role: true, Content: answer})
+	_ = sw.agent(id, model, created, agentEvent{Finish: "stop", Usage: usage})
+	_ = sw.agentDone()
 }
 
 const defaultPublicModelName = "m365-copilot"
@@ -3719,12 +3478,12 @@ func scopedSessionKeyWithUser(r *http.Request, user, key string) string {
 	user = strings.TrimSpace(user)
 	if tenant != "" {
 		if user != "" {
-			return "k:" + tenant + "\x00" + user + ":" + key
+			return "ku:" + mustJSON([]string{tenant, user, key})
 		}
 		return "k:" + tenant + ":" + key
 	}
 	if user != "" {
-		return "u:" + user + ":" + key
+		return "u:" + mustJSON([]string{user, key})
 	}
 	return key
 }
@@ -3780,6 +3539,7 @@ func detectedCallsToOAIMap(calls []detectedToolCall) []map[string]any {
 
 func (s *Server) commitSessionTurn(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, assistantMsg oaiMsg, explicitAlias, sessionKey, convCacheModel, tone, prompt string, startedAt time.Time) string {
 	if res.ConversationID == "" {
+		s.recordAgentUsage(acc, body, r, assistantMsg, EstimateTokens(prompt), 0, startedAt)
 		return ""
 	}
 	if body.User != "" && s.userSessions != nil {
@@ -3845,26 +3605,36 @@ func (s *Server) bindConversationMsg(acc auth.AccountToken, body *oaiReq, r *htt
 		}
 	}
 	cacheStats.RecordRequest(apiKey, historyTokens > 0, newTokens, historyTokens, sessCount)
-	if s.usage != nil {
-		outText := contentToString(assistantMsg.Content)
-		if outText == "" && len(assistantMsg.ToolCalls) > 0 {
-			outText = mustJSON(assistantMsg.ToolCalls)
-		}
-		s.usage.record(UsageRecord{
-			Time:         time.Now(),
-			APIKeyPrefix: apiKey,
-			AccountEmail: acc.Email,
-			Model:        firstNonEmpty(body.Model, "m365-copilot"),
-			Endpoint:     "/v1/chat/completions",
-			Stream:       body.Stream,
-			InputTokens:  newTokens,
-			OutputTokens: EstimateTokens(outText),
-			CacheTokens:  historyTokens,
-			DurationMs:   time.Since(startedAt).Milliseconds(),
-			Status:       200,
-		})
-	}
+	s.recordAgentUsage(acc, body, r, assistantMsg, newTokens, historyTokens, startedAt)
 	return boundID
+}
+
+// Record each successful model turn once, regardless of whether it retains any
+// upstream conversation. Adapters only format the protocol's usage response.
+func (s *Server) recordAgentUsage(acc auth.AccountToken, body *oaiReq, r *http.Request, assistantMsg oaiMsg, inputTokens, cacheTokens int64, startedAt time.Time) {
+	if s.usage == nil {
+		return
+	}
+	outText := contentToString(assistantMsg.Content)
+	if len(assistantMsg.ToolCalls) > 0 {
+		outText += mustJSON(assistantMsg.ToolCalls)
+	}
+	s.usage.record(UsageRecord{
+		Time: time.Now(), APIKeyPrefix: extractAPIKey(r), AccountEmail: acc.Email,
+		Model: firstNonEmpty(body.Model, "m365-copilot"), Endpoint: agentUsageEndpoint(r), Stream: body.Stream,
+		InputTokens: inputTokens, OutputTokens: EstimateTokens(outText), CacheTokens: cacheTokens,
+		DurationMs: time.Since(startedAt).Milliseconds(), Status: 200,
+	})
+}
+
+func agentUsageEndpoint(r *http.Request) string {
+	if r != nil && r.URL != nil {
+		switch r.URL.Path {
+		case "/v1/responses", "/v1/messages":
+			return r.URL.Path
+		}
+	}
+	return "/v1/chat/completions"
 }
 
 func extractAPIKey(r *http.Request) string {
@@ -3954,4 +3724,32 @@ func extractOIDTID(accessToken string) (oid, tid string) {
 		tid = v
 	}
 	return oid, tid
+}
+
+func shouldIsolateAgentSession(disableImplicit, agent bool, alias, sessionKey string) bool {
+	if sessionKey != "" {
+		return false
+	}
+	if agent && (alias == "" || strings.HasPrefix(alias, "pck:")) {
+		return true
+	}
+	return disableImplicit && alias == ""
+}
+func isDirectAgentWriter(w http.ResponseWriter) bool { _, ok := w.(agentEventReceiver); return ok }
+func setEffectiveReasoningHeaders(w http.ResponseWriter, model, tone string) {
+	w.Header().Set("X-M365-Effective-Tone", tone)
+	mode := "gateway_tone_routing"
+	if _, ok := configuredModelTone(model, currentSettings().ModelMappings); ok {
+		mode = "fixed_tone"
+	}
+	w.Header().Set("X-M365-Reasoning-Mode", mode)
+}
+func setAdapterReasoningHeaders(w http.ResponseWriter, o oaiReq) {
+	effort := o.ReasoningEffort
+	if o.Reasoning != nil && o.Reasoning.Effort != "" {
+		effort = o.Reasoning.Effort
+	}
+	if tone, err := reasoningTone(o.Model, effort); err == nil {
+		setEffectiveReasoningHeaders(w, o.Model, tone)
+	}
 }

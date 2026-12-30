@@ -2,8 +2,10 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 
 type debugRecord struct {
 	ID           string    `json:"id"`
+	RequestID    string    `json:"requestId,omitempty"`
 	At           time.Time `json:"at"`
 	Path         string    `json:"path"`
 	Method       string    `json:"method"`
@@ -123,10 +126,27 @@ func (d *debugStore) add(r debugRecord) {
 	if len(d.records) > 500 {
 		d.records = d.records[len(d.records)-500:]
 	}
+	if e := os.MkdirAll(filepath.Dir(d.path), 0700); e != nil {
+		log.Printf("[debug] create directory: %v", e)
+		return
+	}
+	const maxLogBytes = 5 << 20
+	if info, err := os.Stat(d.path); err == nil && info.Size() >= maxLogBytes {
+		_ = os.Remove(d.path + ".2")
+		_ = os.Rename(d.path+".1", d.path+".2")
+		if err := os.Rename(d.path, d.path+".1"); err != nil {
+			log.Printf("[debug] rotate: %v", err)
+			return
+		}
+	}
 	if f, e := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); e == nil {
 		b, _ := json.Marshal(r)
-		_, _ = f.Write(append(b, '\n'))
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			log.Printf("[debug] write: %v", err)
+		}
 		_ = f.Close()
+	} else {
+		log.Printf("[debug] open: %v", e)
 	}
 }
 func (d *debugStore) list() []debugRecord {
@@ -149,12 +169,8 @@ func (d *debugStore) get(id string) (debugRecord, bool) {
 	return debugRecord{}, false
 }
 
-const (
-	maxDebugCaptureBytes = 256 << 10
-	// Keep debug snapshots bounded without truncating the request forwarded to
-	// the actual handler. Images and audio data URLs commonly exceed 256 KiB.
-	maxDebugRequestBytes = 10 << 20
-)
+// Bound the diagnostic snapshot, not the forwarded request.
+const maxDebugCaptureBytes = 256 << 10
 
 type limitedBuffer struct {
 	bytes.Buffer
@@ -176,11 +192,19 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 type captureWriter struct {
 	http.ResponseWriter
-	status int
-	body   limitedBuffer
+	status       int
+	body         limitedBuffer
+	capture      bool
+	bytesWritten int
 }
 
-func (c *captureWriter) WriteHeader(s int) { c.status = s; c.ResponseWriter.WriteHeader(s) }
+func (c *captureWriter) WriteHeader(s int) {
+	if c.status == 0 {
+		c.status = s
+		c.ResponseWriter.WriteHeader(s)
+	}
+}
+func (c *captureWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 func (c *captureWriter) Flush() {
 	if c.status == 0 {
 		c.status = 200
@@ -194,12 +218,15 @@ func (c *captureWriter) Write(b []byte) (int, error) {
 	if c.status == 0 {
 		c.status = 200
 	}
-	c.body.Write(b)
+	c.bytesWritten += len(b)
+	if c.capture {
+		c.body.Write(b)
+	}
 	return c.ResponseWriter.Write(b)
 }
 func (s *Server) debugMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		if s.debug == nil || !strings.HasPrefix(r.URL.Path, "/v1/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -208,16 +235,27 @@ func (s *Server) debugMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		var in []byte
-		if r.Body != nil && r.ContentLength > 0 && r.ContentLength < maxDebugCaptureBytes {
-			in, _ = io.ReadAll(io.LimitReader(r.Body, maxDebugCaptureBytes))
-			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(in), r.Body))
+		capture := os.Getenv("M365_DEBUG_CAPTURE_CONTENT") == "1" || strings.EqualFold(os.Getenv("M365_DEBUG_CAPTURE_CONTENT"), "true")
+		var in limitedBuffer
+		if capture && r.Body != nil {
+			r.Body = &debugRequestBody{Reader: io.TeeReader(r.Body, &in), Closer: r.Body}
 		}
-		cw := &captureWriter{ResponseWriter: w}
+		cw := &captureWriter{ResponseWriter: w, capture: capture}
+		trace := &agentTrace{Capture: capture, Remaining: maxDebugCaptureBytes}
+		r = r.WithContext(context.WithValue(r.Context(), traceContextKey{}, trace))
 		start := time.Now()
 		next.ServeHTTP(cw, r)
-		out := cw.body.Bytes()
-		rec := debugRecord{ID: "dbg_" + uuid.NewString(), At: start, Level: debugLevel(cw.status), Path: r.URL.Path, Method: r.Method, Status: cw.status, DurationMS: time.Since(start).Milliseconds(), TokenSource: "unavailable_from_chathub", CacheSource: "not_reported_by_upstream", Client: redactBody(in), Gateway: redactBody(out), Upstream: map[string]any{"captured": false, "reason": "ChatHub transport tracing not yet attached to request context"}}
+		status := cw.status
+		if status == 0 {
+			status = 200
+		}
+		client := map[string]any{"content_captured": capture, "content_length": r.ContentLength}
+		gateway := map[string]any{"content_captured": capture, "response_bytes": cw.bytesWritten}
+		if capture {
+			client["body"] = safeDebugSnapshot(in.Bytes(), in.truncated)
+			gateway["body"] = safeDebugSnapshot(cw.body.Bytes(), cw.body.truncated)
+		}
+		rec := debugRecord{ID: "dbg_" + uuid.NewString(), RequestID: requestIDFrom(r), At: start, Level: debugLevel(status), Path: r.URL.Path, Method: r.Method, Status: status, DurationMS: time.Since(start).Milliseconds(), TokenSource: "unavailable_from_chathub", CacheSource: "not_reported_by_upstream", Client: client, Gateway: gateway, Upstream: map[string]any{"captured": true, "events": trace.snapshot()}}
 		s.debug.add(rec)
 	})
 }
@@ -230,4 +268,42 @@ func (s *Server) debugDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOpenAIError(w, http.StatusNotFound, "not_found", "not found")
+}
+
+type debugRequestBody struct {
+	io.Reader
+	io.Closer
+}
+
+// Do not retain invalid/truncated JSON or raw SSE as unredacted text. SSE
+// frames are parsed and redacted independently. Free-form message content can
+// still contain private information; opt-in captures are for local diagnosis.
+func safeDebugSnapshot(b []byte, truncated bool) any {
+	if truncated {
+		return map[string]any{"truncated": true, "captured_bytes": len(b)}
+	}
+	var v any
+	if json.Unmarshal(b, &v) == nil {
+		redactValue(v)
+		return v
+	}
+	var frames []any
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "[DONE]" {
+			frames = append(frames, payload)
+			continue
+		}
+		if json.Unmarshal([]byte(payload), &v) == nil {
+			redactValue(v)
+			frames = append(frames, v)
+		}
+	}
+	if len(frames) > 0 {
+		return frames
+	}
+	return map[string]any{"captured_bytes": len(b), "unsupported_format": true}
 }

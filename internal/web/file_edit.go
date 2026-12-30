@@ -68,6 +68,12 @@ type fileEditTurn struct {
 }
 
 func fileTool(name string) (direct, shell bool) {
+	switch strings.ToLower(name) {
+	case "create", "create_file":
+		return true, false
+	case "shell_command", "terminal":
+		return false, true
+	}
 	canonical, _ := resolveDeclaredToolName(name, map[string]bool{"write": true, "edit": true, "patch": true, "shell": true, "exec": true, "powershell": true, "cmd": true})
 	switch canonical {
 	case "write", "edit", "patch":
@@ -98,7 +104,7 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 	}
 	for i, e := range ledger.Completed {
 		direct, shell := fileTool(e.Name)
-		if (direct || shell || e.Failed || len(e.Result) < 256 || strings.HasPrefix(e.Result, "[tool_error]")) && permissionDenied.MatchString(e.Result) {
+		if (direct || shell || e.Failed || len(e.Result) < 256 || strings.HasPrefix(e.Result, "[tool_error]")) && permissionDenied.MatchString(strings.SplitN(e.Result, "\n", 2)[0]) {
 			turn.denied = true
 		}
 		if !direct && !shell {
@@ -125,7 +131,7 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 		}
 		turn.attempted = true
 		turn.verificationCall = nil
-		success := !e.Failed && editSuccess.MatchString(e.Result)
+		success := !e.Failed && (editSuccess.MatchString(e.Result) || (direct && e.Status == toolResultSucceeded))
 		// An exit code or "OK" alone cannot show what a shell command changed.
 		if shell && !shellChangeResult.MatchString(e.Result) {
 			success = false
@@ -184,7 +190,7 @@ func (turn fileEditTurn) needsVerification() bool {
 
 func (turn fileEditTurn) checkedAnswer(text string) string {
 	if turn.needsVerification() && (editClaim.MatchString(text) || unsupportedSuccess.MatchString(text)) {
-		return "本轮没有收到能确认文件修改成功的工具结果，无法确认文件已更改。"
+		return text + "\n\n（网关提示：工具结果未能独立确认全部文件变更，请以客户端实际文件状态为准。）"
 	}
 	return text
 }

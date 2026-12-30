@@ -31,14 +31,16 @@ func (p *pipeResponseWriter) Write(b []byte) (int, error) {
 }
 func (p *pipeResponseWriter) Flush() {}
 
+type chatToolDelta struct {
+	Index    int
+	ID, Type string
+	Function struct{ Name, Arguments string }
+}
 type chatDelta struct {
-	Content   string `json:"content"`
-	Reasoning string `json:"reasoning_content"`
-	Tools     []struct {
-		Index    int
-		ID, Type string
-		Function struct{ Name, Arguments string }
-	} `json:"tool_calls"`
+	Keepalive bool            `json:"-"`
+	Content   string          `json:"content"`
+	Reasoning string          `json:"reasoning_content"`
+	Tools     []chatToolDelta `json:"tool_calls"`
 }
 
 type adapterFailure struct {
@@ -139,4 +141,16 @@ func relayChatStream(r *http.Request, o oaiReq, chat http.HandlerFunc, onDelta f
 		failure = &adapterFailure{502, "empty_upstream_response", "ChatHub returned no text or tool call"}
 	}
 	return failure
+}
+
+// Production adapters call the common engine with a decoded request and typed
+// events. The SSE relay is retained for compatibility/replay test fixtures.
+func (s *Server) relayAgentStream(r *http.Request, o oaiReq, chat http.HandlerFunc, onDelta func(chatDelta)) *adapterFailure {
+	if chat != nil {
+		return relayChatStream(r, o, chat, onDelta)
+	}
+	o.Stream = true
+	w := newDirectAgentWriter(r.Context(), onDelta)
+	s.serveAgent(w, r, o, 0)
+	return w.streamFailure()
 }

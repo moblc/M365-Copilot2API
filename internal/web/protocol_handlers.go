@@ -1,15 +1,12 @@
 package web
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"time"
@@ -24,11 +21,23 @@ import (
 // under one API key via `user` cannot cross-read, and two explicit sessions
 // (X-M365-Session-Id / Session-Id) cannot cross-read.
 func responseNamespace(tenant, user, sessionID string) string {
-	return tenant + "\x00" + strings.TrimSpace(user) + "\x00" + sessionID
+	return mustJSON([]string{tenant, strings.TrimSpace(user), sessionID})
 }
 
-func responseSessionID(r *http.Request) string {
-	return explicitSessionHeader(r)
+func responseSessionID(r *http.Request, requests ...oaiReq) string {
+	if h := explicitSessionHeader(r); h != "" {
+		return h
+	}
+	if len(requests) > 0 {
+		o := requests[0]
+		if o.SessionKey != "" {
+			return "body:" + o.SessionKey
+		}
+		if o.Metadata != nil && o.Metadata.SessionID != "" {
+			return "metadata:" + o.Metadata.SessionID
+		}
+	}
+	return ""
 }
 
 func tenantHashPrefix(tenant string) string {
@@ -92,17 +101,28 @@ func sessionHashPrefix(s string) string {
 
 // streamResponsesAdapter converts the internal OpenAI SSE incrementally instead
 // of buffering the entire completion in httptest.ResponseRecorder.
-func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, chat http.HandlerFunc) {
+func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, chat http.HandlerFunc) bool {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
+	sequence := 0
+	var emitErr error
 	emit := func(name string, v any) error {
-		return writeSSE(r, w, flusher, name, v)
+		if emitErr != nil {
+			return emitErr
+		}
+		if m, ok := v.(map[string]any); ok {
+			m["sequence_number"] = sequence
+			sequence++
+		}
+		emitErr = writeSSE(r, w, flusher, name, v)
+		return emitErr
 	}
 	id := "resp_" + uuid.NewString()
 	created := time.Now().Unix()
 	emit("response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": model, "output": []any{}}})
+	emit("response.in_progress", map[string]any{"type": "response.in_progress", "response": map[string]any{"id": id, "object": "response", "created_at": created, "status": "in_progress", "model": model, "output": []any{}}})
 
 	// Chat tool indices are local to tool_calls. Responses indices cover
 	// every output item, including a message preceding the first tool.
@@ -115,13 +135,20 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	calls := map[int]*outputItem{}
 	var message *outputItem
 	var text strings.Builder
-	failure := relayChatStream(r, o, chat, func(delta chatDelta) {
+	failure := s.relayAgentStream(r, o, chat, func(delta chatDelta) {
+		if delta.Keepalive {
+			if emitErr == nil {
+				emitErr = sseRaw(r.Context(), w, flusher, ": keepalive\n\n")
+			}
+			return
+		}
 		if delta.Content != "" {
 			if message == nil {
 				message = &outputItem{index: len(items), id: "msg_" + uuid.NewString(), kind: "message"}
 				items = append(items, message)
-				item := map[string]any{"type": "message", "id": message.id, "role": "assistant", "status": "in_progress", "content": []any{map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}}
+				item := map[string]any{"type": "message", "id": message.id, "role": "assistant", "status": "in_progress", "content": []any{}}
 				emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": message.index, "item": item})
+				emit("response.content_part.added", map[string]any{"type": "response.content_part.added", "output_index": message.index, "item_id": message.id, "content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}})
 			}
 			text.WriteString(delta.Content)
 			emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": message.index, "content_index": 0, "item_id": message.id, "delta": delta.Content})
@@ -137,6 +164,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 				calls[tc.Index] = st
 				items = append(items, st)
 				item := map[string]any{"type": kind, "id": st.id, "call_id": st.callID, "name": st.name, field: "", "status": "in_progress"}
+				applyResponseToolNamespace(item, o.Tools, st.name)
 				emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": st.index, "item": item})
 			} else {
 				if tc.ID != "" {
@@ -152,15 +180,15 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	})
-	if r.Context().Err() != nil {
-		return
+	if r.Context().Err() != nil || emitErr != nil {
+		return false
 	}
 	if failure != nil {
 		emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{
 			"id": id, "object": "response", "status": "failed", "model": model,
 			"error": map[string]any{"code": failure.Code, "message": failure.Message},
 		}})
-		return
+		return false
 	}
 	output := make([]any, 0, len(items))
 	var storedToolCalls []map[string]any
@@ -172,9 +200,11 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			item["role"] = "assistant"
 			item["content"] = []any{map[string]any{"type": "output_text", "text": text.String(), "annotations": []any{}}}
 			emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "output_index": st.index, "content_index": 0, "item_id": st.id, "text": text.String()})
+			emit("response.content_part.done", map[string]any{"type": "response.content_part.done", "output_index": st.index, "item_id": st.id, "content_index": 0, "part": item["content"].([]any)[0]})
 		} else {
 			args := st.args.String()
 			item["call_id"], item["name"] = st.callID, st.name
+			applyResponseToolNamespace(item, o.Tools, st.name)
 			typ := "function"
 			if st.kind == "custom_tool_call" {
 				typ = "custom"
@@ -193,6 +223,9 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		output = append(output, item)
 		emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": st.index, "item": item})
 	}
+	if emitErr != nil || len(output) == 0 {
+		return false
+	}
 	usageOutput := usage.String()
 	estimate := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, usageOutput)
 	// Persist the streamed response node so a follow-up request carrying
@@ -206,13 +239,16 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			tenant = "anonymous"
 		}
 	}
-	sessionID := responseSessionID(r)
+	sessionID := responseSessionID(r, o)
 	nsKey := responseNamespace(tenant, o.User, sessionID)
 	stored := append([]oaiMsg(nil), o.Messages...)
 	storedTools := append([]chathub.Tool(nil), o.Tools...)
 	stored = append(stored, oaiMsg{Role: "assistant", Content: text.String(), ToolCalls: storedToolCalls})
 	toolCallsMap := buildRespToolCallsMap(storedToolCalls)
 	s.responseMu.Lock()
+	if s.responseMessages == nil {
+		s.responseMessages = map[string]map[string]*RespNode{}
+	}
 	bucket := s.responseMessages[nsKey]
 	if bucket == nil {
 		bucket = map[string]*RespNode{}
@@ -237,31 +273,38 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	s.responseMu.Unlock()
 
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": localUsageMetadata(estimate.Source)}
-	emit("response.completed", map[string]any{"type": "response.completed", "response": resp})
+	if err := emit("response.completed", map[string]any{"type": "response.completed", "response": resp}); err != nil {
+		s.responseMu.Lock()
+		delete(s.responseMessages[nsKey], id)
+		s.responseMu.Unlock()
+		return false
+	}
+	return true
 }
 
 func (s *Server) runOpenAIAdapter(r *http.Request, o oaiReq) (map[string]any, []byte, int, error) {
 	o.Stream = false
-	b, _ := json.Marshal(o)
-	r2 := r.Clone(r.Context())
-	r2.Method = http.MethodPost
-	r2.Body = io.NopCloser(bytes.NewReader(b))
-	r2.ContentLength = int64(len(b))
-	rr := httptest.NewRecorder()
-	s.openaiChat(rr, r2)
+	w := newDirectAgentWriter(r.Context(), nil)
+	s.serveAgent(w, r, o, 0)
+	if w.result != nil {
+		// No serialization of successful assistant data.
+		if w.status >= 400 {
+			return w.result, []byte(mustJSON(w.result)), w.status, nil
+		}
+		return w.result, nil, w.status, nil
+	}
 	var out map[string]any
-	err := json.Unmarshal(rr.Body.Bytes(), &out)
-	return out, rr.Body.Bytes(), rr.Code, err
+	err := json.Unmarshal(w.raw, &out)
+	return out, w.raw, w.status, err
 }
 
 func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
-	startedAt := time.Now()
 	if r.Method != http.MethodPost {
 		writeResponsesError(w, 405, "invalid_request_error", "method not allowed")
 		return
 	}
 	var body responsesRequest
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 10<<20)).Decode(&body) != nil {
 		writeResponsesError(w, 400, "invalid_request_error", "bad json")
 		return
 	}
@@ -284,14 +327,20 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 			tenant = "anonymous"
 		}
 	}
-	sessionID := responseSessionID(r)
+	sessionID := responseSessionID(r, o)
 	nsKey := responseNamespace(tenant, o.User, sessionID)
+	setAdapterReasoningHeaders(w, o)
+	success := false
 	if body.PreviousResponseID != "" {
+		if body.NewConversation {
+			writeResponsesError(w, 400, "invalid_request_error", "new_conversation cannot use previous_response_id")
+			return
+		}
 		toolIDs := extractResponsesToolOutputIDs(body.Input)
 		s.responseMu.Lock()
 		bucket := s.responseMessages[nsKey]
 		prior, ok := bucket[body.PreviousResponseID]
-		if !ok || len(prior.Messages) == 0 {
+		if !ok || len(prior.Messages) == 0 || time.Since(prior.At) > time.Hour {
 			s.responseMu.Unlock()
 			writeResponsesError(w, 400, "invalid_request_error", "unknown previous_response_id")
 			return
@@ -317,9 +366,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(toolIDs) > 0 {
-			if len(prior.ToolCalls) == 0 {
+			if len(prior.ToolCalls) == 0 || len(toolIDs) != len(prior.ToolCalls) {
 				s.responseMu.Unlock()
-				writeResponsesError(w, 400, "invalid_request_error", "previous_response_id has no pending tool calls")
+				writeResponsesError(w, 400, "invalid_request_error", "tool results must match all pending calls on previous_response_id")
 				return
 			}
 			seen := make(map[string]bool, len(toolIDs))
@@ -349,6 +398,19 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		newVersion := prior.Version
 		parentToolCount := len(prior.ToolCalls)
 		s.responseMu.Unlock()
+		// An HTTP/upstream failure must not permanently consume a valid tool
+		// continuation. Release only our own claim, never another request's.
+		defer func() {
+			if success {
+				return
+			}
+			s.responseMu.Lock()
+			defer s.responseMu.Unlock()
+			if node := s.responseMessages[nsKey][body.PreviousResponseID]; node == prior && node.Version == newVersion {
+				node.Consumed = false
+			}
+		}()
+
 		log.Printf("[responses-audit] tenantHash=%s session=%s previous=%s action=consumed version=%d tool_ids=%v parentToolCalls=%d", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), body.PreviousResponseID, newVersion, toolIDs, parentToolCount)
 		if s.debug != nil {
 			s.debug.add(debugRecord{ID: "resp_" + uuid.NewString(), At: time.Now(), Path: "/v1/responses", Method: "POST", Status: 200, Level: "info", Gateway: map[string]any{"previous_response_id": body.PreviousResponseID, "tenantHash": tenantHashPrefix(tenant), "session": sessionHashPrefix(sessionID), "tool_ids": toolIDs, "version": newVersion, "parentToolCalls": parentToolCount, "action": "consumed"}})
@@ -364,7 +426,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		o.PromptCacheKey = "respchain_" + uuid.NewString()
 	}
 	if body.Stream {
-		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), s.openaiChat)
+		success = s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), nil)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
@@ -391,16 +453,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	estimate := estimateResponsesUsage(firstNonEmpty(body.Model, "m365-copilot"), o.Messages, o.Tools, o.ToolChoice, outputForUsage)
 	out["usage"] = estimate.Values
 	out["m365_usage_source"] = estimate.Source
-	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: extractAPIKey(r),
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/responses",
-		InputTokens:  int64(estimate.Values["input_tokens"].(int)),
-		OutputTokens: int64(estimate.Values["output_tokens"].(int)),
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
-	})
+
 	// Retain the normalized history so a subsequent previous_response_id can
 	// validate its function_call_output against the original tool call.
 	if _, ok := out["id"].(string); ok {
@@ -427,6 +480,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		}
 		toolCallsMap := buildRespToolCallsMap(storedToolCalls)
 		s.responseMu.Lock()
+		if s.responseMessages == nil {
+			s.responseMessages = map[string]map[string]*RespNode{}
+		}
 		bucket := s.responseMessages[nsKey]
 		if bucket == nil {
 			bucket = map[string]*RespNode{}
@@ -451,6 +507,8 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		s.responseMu.Unlock()
 		log.Printf("[responses-audit] tenantHash=%s session=%s new=%s parent=%s toolCalls=%d version=1", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), publicID, body.PreviousResponseID, len(toolCallsMap))
 	}
+	out["m365_tools"] = o.Tools
+	success = true
 	writeResponsesResult(w, firstNonEmpty(body.Model, "m365-copilot"), body.Stream, out)
 }
 
@@ -522,7 +580,14 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 	calls := map[int]*anthTC{}
 	var outText strings.Builder
 
-	failure := relayChatStream(r, o, chat, func(delta chatDelta) {
+	failure := s.relayAgentStream(r, o, chat, func(delta chatDelta) {
+		if delta.Keepalive {
+			if !aborted {
+				ensureStarted()
+				emit("ping", map[string]any{"type": "ping"})
+			}
+			return
+		}
 		if reasoning := delta.Reasoning; reasoning != "" {
 			ensureStarted()
 			if openBlockType != "thinking" {
@@ -631,16 +696,6 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 	})
 	emit("message_stop", map[string]any{"type": "message_stop"})
 
-	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: extractAPIKey(r),
-		Model:        model,
-		Endpoint:     "/v1/messages",
-		InputTokens:  inputTokens,
-		OutputTokens: outputTokens,
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
-	})
 }
 
 func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -650,7 +705,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body anthropicRequest
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 10<<20)).Decode(&body) != nil {
 		writeAnthropicError(w, 400, "invalid_request_error", "bad json")
 		return
 	}
@@ -659,8 +714,9 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
+	setAdapterReasoningHeaders(w, o)
 	if body.Stream {
-		s.streamAnthropicAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), startedAt, s.openaiChat)
+		s.streamAnthropicAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), startedAt, nil)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
@@ -672,16 +728,6 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadGateway, "api_error", "upstream protocol error: "+err.Error())
 		return
 	}
-	estimate := estimateResponsesUsage(firstNonEmpty(body.Model, "m365-copilot"), o.Messages, o.Tools, o.ToolChoice, "")
-	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: extractAPIKey(r),
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/messages",
-		InputTokens:  int64(estimate.Values["input_tokens"].(int)),
-		OutputTokens: int64(estimate.Values["output_tokens"].(int)),
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
-	})
+
 	writeAnthropicResult(w, firstNonEmpty(body.Model, "m365-copilot"), body.Stream, out)
 }

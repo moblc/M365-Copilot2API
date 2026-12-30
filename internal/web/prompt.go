@@ -185,6 +185,7 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 		text       string
 		toolCalls  []map[string]any
 		toolCallID string
+		status     toolResultStatus
 	}
 	var turns []flatTurn
 	lastRealUserText := ""
@@ -239,6 +240,7 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 			text:       txt,
 			toolCalls:  m.ToolCalls,
 			toolCallID: m.ToolCallID,
+			status:     classifyToolResult(m.Content, m.ToolIsError),
 		})
 	}
 
@@ -268,7 +270,10 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 		}
 		if t.role == "tool" {
 			txt := compactToolResult(t.text, 4000)
-			b.WriteString(fmt.Sprintf("\n[tool result id=%s]\n%s\n", t.toolCallID, txt))
+			if txt == "" {
+				txt = "(empty result returned)"
+			}
+			b.WriteString(fmt.Sprintf("\n[tool result id=%s]\nStatus: %s (transport result; not proof of changed files)\n%s\n", t.toolCallID, t.status, txt))
 			continue
 		}
 		if t.text == "" {
@@ -278,9 +283,9 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 	}
 	if lastRole == "tool" {
 		if lastRealUserText != "" {
-			b.WriteString(fmt.Sprintf("\n[continuation]\nThe tool action above has been executed by the host and its output/error is shown above. Continue fulfilling the user's task (%s): if the previous action failed or more steps are needed, emit the next tool call now; otherwise give the user your final answer.\n", compactToolResult(lastRealUserText, 240)))
+			b.WriteString(fmt.Sprintf("\n[continuation]\nThe host returned the tool result above. An empty or unknown result is not proof of success. Continue fulfilling the user's task (%s): if the previous action failed or more steps are needed, emit the next tool call now; otherwise give the user your final answer.\n", compactToolResult(lastRealUserText, 240)))
 		} else {
-			b.WriteString("\n[continuation]\nThe tool action above has been executed by the host and its output/error is shown above. Continue the task: if the previous action failed or more steps are needed, emit the next tool call now; otherwise give the user your final answer.\n")
+			b.WriteString("\n[continuation]\nThe host returned the tool result above. An empty or unknown result is not proof of success. Continue the task: if the previous action failed or more steps are needed, emit the next tool call now; otherwise give the user your final answer.\n")
 		}
 	}
 	return strings.TrimSpace(b.String()), attachments

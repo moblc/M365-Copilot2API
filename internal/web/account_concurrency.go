@@ -141,7 +141,9 @@ func (s *Server) chatWithAccount(ctx context.Context, accountID string, account 
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	traceDone := traceUpstreamStart(ctx, accountID, request)
 	result, err := s.accountClient(accountID).Chat(ctx, account, request)
+	traceDone(result, err)
 	s.markAccountResult(accountID, err)
 	return result, err
 }
@@ -155,7 +157,9 @@ func (s *Server) chatWithAccountEvents(ctx context.Context, accountID string, ac
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	traceDone := traceUpstreamStart(ctx, accountID, request)
 	result, err := s.accountClient(accountID).ChatWithEvents(ctx, account, request, onEvent)
+	traceDone(result, err)
 	s.markAccountResult(accountID, err)
 	return result, err
 }
@@ -169,7 +173,9 @@ func (s *Server) chatWithAccountReasoning(ctx context.Context, accountID string,
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	traceDone := traceUpstreamStart(ctx, accountID, request)
 	result, err := s.accountClient(accountID).ChatWithReasoning(ctx, account, request, onDelta, onReasoning)
+	traceDone(result, err)
 	s.markAccountResult(accountID, err)
 	return result, err
 }

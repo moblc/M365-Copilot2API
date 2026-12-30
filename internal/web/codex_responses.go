@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"m365-copilot2api/internal/chathub"
 	"net/http"
 	"time"
 
@@ -35,6 +36,15 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 		messageID := "msg_" + uuid.NewString()
 		output = append(output, map[string]any{"type": "message", "id": messageID, "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}})
 	}
+	if tools, ok := src["m365_tools"].([]chathub.Tool); ok {
+		for _, raw := range output {
+			if item, ok := raw.(map[string]any); ok {
+				if name, ok := item["name"].(string); ok {
+					applyResponseToolNamespace(item, tools, name)
+				}
+			}
+		}
+	}
 	usage, _ := src["usage"].(map[string]any)
 	usageSource, _ := src["m365_usage_source"].(string)
 	if usage == nil {
@@ -53,15 +63,21 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 	w.Header().Set("Content-Type", "text/event-stream")
 	f, _ := w.(http.Flusher)
 	aborted := false
+	sequence := 0
 	emit := func(name string, v any) {
 		if aborted {
 			return
+		}
+		if m, ok := v.(map[string]any); ok {
+			m["sequence_number"] = sequence
+			sequence++
 		}
 		if err := sseWriteFrame(w, f, name, v); err != nil {
 			aborted = true
 		}
 	}
 	emit("response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": model, "output": []any{}}})
+	emit("response.in_progress", map[string]any{"type": "response.in_progress", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": model, "output": []any{}}})
 	for i, item := range output {
 		m, _ := item.(map[string]any)
 		addedItem := item
@@ -81,12 +97,18 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 			added["status"] = "in_progress"
 			addedItem = added
 		}
+		if m["type"] == "message" {
+			addedItem = map[string]any{"type": "message", "id": m["id"], "role": "assistant", "status": "in_progress", "content": []any{}}
+		}
 		emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": i, "item": addedItem})
 		if m["type"] == "message" {
 			content, _ := m["content"].([]any)
 			if len(content) > 0 {
 				c, _ := content[0].(map[string]any)
-				emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": i, "content_index": 0, "delta": c["text"]})
+				emit("response.content_part.added", map[string]any{"type": "response.content_part.added", "output_index": i, "item_id": m["id"], "content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}})
+				emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": i, "item_id": m["id"], "content_index": 0, "delta": c["text"]})
+				emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "output_index": i, "item_id": m["id"], "content_index": 0, "text": c["text"]})
+				emit("response.content_part.done", map[string]any{"type": "response.content_part.done", "output_index": i, "item_id": m["id"], "content_index": 0, "part": c})
 			}
 		} else if m["type"] == "function_call" {
 			args, _ := m["arguments"].(string)

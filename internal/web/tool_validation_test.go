@@ -158,7 +158,7 @@ func TestFenceStreamHoldsToolCallWithNestedMarkdownCodeBlock(t *testing.T) {
 		},
 	}}
 	hold := func(fence string) bool {
-		return isToolProtocolText(fence, tools, "auto")
+		return len(fencedToolCalls(fence, tools, "auto")) > 0
 	}
 	full := "我将创建文档：\n```write_file\npath: README.md\n\n# Demo\n\n```python\nprint('hello')\n```\n\nDone.\n```\n后续说明。"
 	for split := 0; split <= len(full); split++ {
@@ -230,11 +230,15 @@ func TestProactiveToolEnvelopeVariantsXMLAndRefusalDetection(t *testing.T) {
 		t.Fatalf("single-prop path alias failed: valid=%+v rejected=%+v", validAlias, rejAlias)
 	}
 
-	// 4) XML <tool_call> tag parsed via parseModelToolDecision.
-	xmlReply := "Let me check.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n</tool_call>"
+	// 4) XML is a decision-only planner format, not mixed assistant prose.
+	xmlReply := "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n</tool_call>"
 	xmlCalls, ok := parseModelToolDecision(xmlReply, tools, "auto")
 	if !ok || len(xmlCalls) != 1 || xmlCalls[0].Name != "get_weather" {
 		t.Fatalf("XML <tool_call> parse failed: ok=%v calls=%+v", ok, xmlCalls)
+	}
+
+	if calls, ok := parseModelToolDecision("Let me check.\n"+xmlReply, tools, "auto"); ok || len(calls) != 0 {
+		t.Fatalf("mixed prose became a planner call: %v %v", calls, ok)
 	}
 
 	// 5) Long Chinese web-chat capability disclaimer (>200 UTF-8 bytes) detected as tool refusal.

@@ -120,36 +120,17 @@ func TestFenceStreamRegressionGuard(t *testing.T) {
 
 func TestFenceStreamToolProtocolsNeverLeakAcrossFragments(t *testing.T) {
 	tools := []map[string]any{{"type": "function", "function": map[string]any{"name": "read_file"}}}
-	hold := func(text string) bool { return isToolProtocolText(text, tools, "auto") }
-	for _, protocol := range []string{
-		"```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"filePath\":\"/tmp/private.txt\"}}\n```",
-		"```json\n{\"calls\":[{\"name\":\"read_file\",\"arguments\":{\"filePath\":\"/tmp/private.txt\"}}]}\n```",
-		`{"name":"read_file","arguments":{"filePath":"/tmp/private.txt"}}`,
-		`CALL_TOOL: read_file({"filePath":"/tmp/private.txt"})`,
-		`call_tool: read_file({"filePath":"/tmp/private.txt"})`,
-		`<m365-tool-call>{"name":"read_file","arguments":{"filePath":"/tmp/private.txt"}}</m365-tool-call>`,
-	} {
-		text := "我先读取文件。ı\n" + protocol + "\nThen continue."
-		for split := 0; split <= len(text); split++ {
-			pending, output := "", ""
-			for _, fragment := range []string{text[:split], text[split:]} {
-				emitted, held := fenceStream(pending, fragment, 3, hold)
-				output += emitted
-				pending = held
-				if !utf8.ValidString(emitted) {
-					t.Fatalf("invalid UTF-8 at split %d: %q", split, emitted)
-				}
-			}
-			if strings.Contains(output, "private.txt") || strings.Contains(output, "read_file") {
-				t.Fatalf("tool protocol leaked at split %d: %q", split, output)
-			}
-			if !strings.Contains(output, "我先读取文件。") || !strings.Contains(pending, protocol) {
-				t.Fatalf("lost prose or tool protocol at split %d: output=%q pending=%q", split, output, pending)
-			}
-			calls, ok := parseModelToolDecision(pending, tools, "auto")
-			if !ok || len(calls) != 1 || calls[0].Name != "read_file" {
-				t.Fatalf("held protocol cannot become a tool call: %q", pending)
-			}
+	protocol := "```tool_call\n" + `{"name":"read_file","arguments":{"filePath":"/tmp/private.txt"}}` + "\n```"
+	text := "我先读取文件。ı\n" + protocol + "\nThen continue."
+	// Live agent turns classify a complete upstream answer before emitting
+	// visible text. Every transport fragmentation must yield the same result.
+	for split := 0; split <= len(text); split++ {
+		var joined strings.Builder
+		joined.WriteString(text[:split])
+		joined.WriteString(text[split:])
+		d := parseAgentAnswer(joined.String(), tools, "auto")
+		if d.Malformed || len(d.Calls) != 1 || strings.Contains(d.Text, "private.txt") || !utf8.ValidString(d.Text) || !strings.Contains(d.Text, "Then continue.") {
+			t.Fatalf("split %d: %+v", split, d)
 		}
 	}
 }

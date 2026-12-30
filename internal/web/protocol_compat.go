@@ -49,6 +49,9 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 			m.CopilotTempSession = true
 		}
 		o.Metadata = &m
+		if o.User == "" {
+			o.User = strings.TrimSpace(m.UserID)
+		}
 	}
 	if r.Temperature != nil {
 		o.Temperature = r.Temperature
@@ -88,6 +91,11 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 				// model is never told what it can call.
 				extraTools = append(extraTools, flattenAdditionalTools(m["tools"])...)
 				continue
+			case "reasoning", "tool_search_call", "tool_search_output":
+				// Metadata, not a new user turn. Tool discovery declarations arrive as additional_tools.
+				continue
+			case "item_reference":
+				return o, fmt.Errorf("item_reference is unsupported; send the referenced item or previous_response_id")
 			case "function_call_progress":
 				// Progress is deliberately not converted into an assistant/tool
 				// message. It is transport metadata from a long-running client-side
@@ -101,13 +109,13 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 				if strings.TrimSpace(id) == "" {
 					return o, fmt.Errorf("function_call_output missing call_id")
 				}
-				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: strings.TrimSpace(id), Content: m["output"]})
+				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: strings.TrimSpace(id), Content: m["output"], ToolIsError: toolErrorFlag(m)})
 			case "custom_tool_call_output":
 				id, _ := m["call_id"].(string)
 				if strings.TrimSpace(id) == "" {
 					return o, fmt.Errorf("custom_tool_call_output missing call_id")
 				}
-				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: strings.TrimSpace(id), Content: m["output"]})
+				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: strings.TrimSpace(id), Content: m["output"], ToolIsError: toolErrorFlag(m)})
 			case "function_call":
 				id, _ := m["call_id"].(string)
 				name, _ := m["name"].(string)
@@ -118,17 +126,20 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 						args = x
 					}
 				}
-				tc := map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": mustJSON(args)}}
+				tc := map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": mustJSON(args), "namespace": m["namespace"]}}
 				appendResponsesAssistantToolCall(&o.Messages, tc)
 			case "custom_tool_call":
 				id, _ := m["call_id"].(string)
 				name, _ := m["name"].(string)
 				input, _ := m["input"].(string)
-				tc := map[string]any{"id": id, "type": "custom", "function": map[string]any{"name": name, "arguments": mustJSON(map[string]any{"input": input})}}
+				tc := map[string]any{"id": id, "type": "custom", "function": map[string]any{"name": name, "arguments": mustJSON(map[string]any{"input": input}), "namespace": m["namespace"]}}
 				appendResponsesAssistantToolCall(&o.Messages, tc)
 			default:
 				role, _ := m["role"].(string)
 				if role == "" {
+					if typ != "" && typ != "message" && typ != "input_text" && typ != "input_image" && typ != "input_file" && typ != "input_audio" {
+						return o, fmt.Errorf("unsupported Responses input item: %s", typ)
+					}
 					role = "user"
 				}
 				// Responses input items use input_text/input_image/input_file/
@@ -144,27 +155,103 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 	default:
 		return o, fmt.Errorf("input must be string or array")
 	}
-	if len(extraTools) > 0 {
-		r.Tools = append(extraTools, r.Tools...)
+	// Flatten both declaration locations. Keep namespaces as metadata and
+	// qualify names only when two distinct tools share the same leaf name.
+	top := make([]any, len(r.Tools))
+	for i, t := range r.Tools {
+		top[i] = t
+	}
+	declared := append(extraTools, flattenAdditionalTools(top)...)
+	counts := map[string]map[string]bool{}
+	for _, t := range declared {
+		typ, _ := t["type"].(string)
+		if typ != "function" && typ != "custom" {
+			continue
+		}
+		name, _ := t["name"].(string)
+		ns, _ := t["namespace"].(string)
+		if name == "" {
+			continue
+		}
+		if counts[name] == nil {
+			counts[name] = map[string]bool{}
+		}
+		counts[name][ns] = true
+	}
+	if c, ok := o.ToolChoice.(map[string]any); ok {
+		normalizeSelection := func(t map[string]any) map[string]any {
+			cp := make(map[string]any, len(t))
+			for k, v := range t {
+				cp[k] = v
+			}
+			name, _ := cp["name"].(string)
+			ns, _ := cp["namespace"].(string)
+			if name != "" && ns != "" {
+				if !counts[name][ns] || len(counts[name]) > 1 {
+					cp["name"] = ns + "." + name
+				}
+			}
+			return cp
+		}
+		cp := normalizeSelection(c)
+		if c["type"] == "allowed_tools" {
+			if list, ok := c["tools"].([]any); ok {
+				items := make([]any, 0, len(list))
+				for _, item := range list {
+					if t, ok := item.(map[string]any); ok {
+						items = append(items, normalizeSelection(t))
+					}
+				}
+				cp["tools"] = items
+			}
+		}
+		o.ToolChoice = cp
 	}
 	hasCustomExec := false
-	for _, t := range r.Tools {
+	seen := map[string]bool{}
+	for _, t := range declared {
 		typ, _ := t["type"].(string)
 		name, _ := t["name"].(string)
-		if typ == "custom" && name == "exec" && toolChoiceAllows(o.ToolChoice, name) {
+		ns, _ := t["namespace"].(string)
+		if (typ != "custom" && typ != "function") || name == "" {
+			continue
+		}
+		internal := name
+		if len(counts[name]) > 1 && ns != "" {
+			internal = ns + "." + name
+		}
+		if seen[internal] {
+			continue
+		}
+		seen[internal] = true
+		if typ == "custom" && name == "exec" && toolChoiceAllows(o.ToolChoice, internal) {
 			hasCustomExec = true
 		}
-		f := map[string]any{"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+		f := map[string]any{"name": internal, "description": t["description"], "parameters": t["parameters"]}
+		if ns != "" {
+			f["namespace"] = ns
+			f["original_name"] = name
+		}
 		if typ == "custom" {
-			// ChatHub accepts JSON function arguments while Codex custom tools
-			// (exec, apply_patch, etc.) accept a raw input string. Preserve the
-			// distinction in Tool.Type and bridge the input through a single string field.
 			f["parameters"] = map[string]any{"type": "object", "properties": map[string]any{"input": map[string]any{"type": "string"}}, "required": []string{"input"}, "additionalProperties": false}
-		} else if typ != "function" {
-			continue
 		}
 		b, _ := json.Marshal(f)
 		o.Tools = append(o.Tools, chathub.Tool{Type: typ, Function: b})
+	}
+	for i := range o.Messages {
+		for _, tc := range o.Messages[i].ToolCalls {
+			fn, _ := tc["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			ns, _ := fn["namespace"].(string)
+			if ns != "" && len(counts[name]) > 1 {
+				fn["name"] = ns + "." + name
+			}
+			delete(fn, "namespace")
+		}
+	}
+
+	if len(o.Tools) == 0 && toolChoiceRequiresCall(o.ToolChoice) && len(declared) > 0 {
+		return o, fmt.Errorf("no supported client tools for requested tool_choice")
 	}
 	if hasCustomExec {
 		o.Messages = append([]oaiMsg{{Role: "system", Content: customExecWorkspaceInstruction}}, o.Messages...)
@@ -176,7 +263,8 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 // additional_tools item. Codex groups its tools under a namespace entry such as
 // {"type":"namespace","name":"functions","tools":[...]}, so the leaf tools have
 // to be lifted out before the gateway can declare them upstream.
-func flattenAdditionalTools(list any) []map[string]any {
+func flattenAdditionalTools(list any) []map[string]any { return flattenNamespacedTools(list, "") }
+func flattenNamespacedTools(list any, namespace string) []map[string]any {
 	items, ok := list.([]any)
 	if !ok {
 		return nil
@@ -187,13 +275,32 @@ func flattenAdditionalTools(list any) []map[string]any {
 		if !ok {
 			continue
 		}
-		if typ, _ := t["type"].(string); typ == "namespace" {
-			out = append(out, flattenAdditionalTools(t["tools"])...)
+		if t["type"] == "namespace" {
+			name, _ := t["name"].(string)
+			if namespace != "" {
+				name = namespace + "." + name
+			}
+			out = append(out, flattenNamespacedTools(t["tools"], name)...)
 			continue
 		}
-		out = append(out, t)
+		cp := make(map[string]any, len(t)+1)
+		for k, v := range t {
+			cp[k] = v
+		}
+		if namespace != "" {
+			cp["namespace"] = namespace
+		}
+		out = append(out, cp)
 	}
 	return out
+}
+func toolErrorFlag(m map[string]any) *bool {
+	for _, key := range []string{"is_error", "isError"} {
+		if b, ok := m[key].(bool); ok {
+			return &b
+		}
+	}
+	return nil
 }
 
 type anthropicMessage struct {
@@ -382,7 +489,7 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 				}
 				id, _ := b["tool_use_id"].(string)
 				isErr, _ := b["is_error"].(bool)
-				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: id, Content: normalizeAnthropicToolResultContent(b["content"], isErr)})
+				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: id, Content: normalizeAnthropicToolResultContent(b["content"], isErr), ToolIsError: toolErrorFlag(b)})
 			}
 		}
 		if len(text) > 0 || len(calls) > 0 {
@@ -421,4 +528,21 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 		}
 	}
 	return o, nil
+}
+
+// Responses uses the leaf name and namespace at the wire boundary; internally
+// names are unique to prevent collisions between client tool collections.
+func applyResponseToolNamespace(item map[string]any, tools []chathub.Tool, internal string) {
+	for _, t := range tools {
+		var f struct {
+			Name         string
+			Namespace    string
+			OriginalName string `json:"original_name"`
+		}
+		if json.Unmarshal(t.Function, &f) == nil && f.Name == internal && f.Namespace != "" {
+			item["namespace"] = f.Namespace
+			item["name"] = f.OriginalName
+			return
+		}
+	}
 }

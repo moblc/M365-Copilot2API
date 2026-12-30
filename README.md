@@ -59,7 +59,7 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 | OpenAI 兼容 `/v1/chat/completions` | 支持流式输出与 function calling |
 | OpenAI Responses `/v1/responses` | 兼容 Responses 协议（Codex 等客户端） |
 | Anthropic 兼容 `/v1/messages` | Claude Code / Cursor 直连 |
-| SSE 流式输出 | 逐字实时返回，`stream: true` |
+| SSE 流式输出 | 普通聊天增量返回；工具轮先判定调用语义，再按端点协议输出 |
 | 工具调用转换 | OpenAI function calling ⇄ M365 工具协议（`router` 规划模式，实测可用；详见 [09 号报告](docs/har-mining/09-tool-planning-modes.md)） |
 | 内容键会话复用 | 以对话上下文为键复用云端对话，命中时只发送增量消息（类似 DeepSeek 上下文缓存） |
 | 会话显式绑定 | `X-M365-Session-Id` 请求头精确指定要继续的会话 |
@@ -72,6 +72,8 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 | 多模态输入 | 支持图片等附件（base64 data URL / https URL），自动完成 M365 上传与消息注解注入 |
 | 图像生成 | `/v1/images/generations` |
 | Web 控制台 | 账号、密钥、代理池、模型、对话、日志一屏管理 |
+
+Agent 工具协议、会话隔离、模型能力及日志排查详见 [Agent 和三端点兼容性](docs/agent-compatibility.md)。
 
 ## 架构
 
@@ -257,7 +259,8 @@ go run ./cmd/ropc-probe --models-har ~/Downloads/copilot.har
 | `M365_SESSION_TTL_MINUTES` | `120` | 会话绑定存活时间（分钟），过期从 `sessions.json` 清除 |
 | `M365_CONTEXT_TTL_MINUTES` | `120` | 上下文指纹复用窗口（分钟） |
 | `M365_CONTEXT_SIMILARITY` | `0.6` | 上下文相似度复用阈值（0~1，Jaccard 相似度） |
-| `M365_LOG_LEVEL` | `info` | 日志级别 |
+| `M365_LOG_LEVEL` | `info` | 日志级别；已有控制台设置优先 |
+| `M365_DEBUG_CAPTURE_CONTENT` | `false` | debug 级别下额外采集有界诊断内容，可能含敏感消息，仅短时排查使用 |
 | `M365_ACCOUNT_DEFAULT_CONCURRENCY` | `8` | 每个账号同时进行的上游调用上限；其余账号仍可继续接收请求 |
 | `M365_PUBLIC_IDENTITY_POLICY` | `false` | 公开身份策略总开关；仅在微软反代渠道显式设为 `true` 时启用身份预设及正文、推理、引用和流式清洗 |
 

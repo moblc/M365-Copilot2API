@@ -70,7 +70,7 @@ func TestModelsAdvertiseContextAndReasoning(t *testing.T) {
 			t.Fatalf("missing display_name: %#v", m)
 		}
 		levels, ok := m["supported_reasoning_levels"].([]any)
-		if !ok || len(levels) == 0 {
+		if !ok || (len(levels) == 0 && m["supports_tools"] == true) {
 			t.Fatalf("missing supported reasoning levels: %#v", m)
 		}
 		for _, level := range levels {
@@ -102,7 +102,7 @@ func TestModelsAdvertiseContextAndReasoning(t *testing.T) {
 		if !ok || policy["mode"] != "tokens" || policy["limit"] != float64(10000) {
 			t.Fatalf("missing truncation policy: %#v", m)
 		}
-		if _, ok := m["experimental_supported_tools"].([]any); !ok || m["supports_search_tool"] != true || m["use_responses_lite"] != false {
+		if _, ok := m["experimental_supported_tools"].([]any); !ok || m["supports_search_tool"] != false || m["use_responses_lite"] != false {
 			t.Fatalf("missing Codex capability metadata: %#v", m)
 		}
 		if m["context_window"].(float64) <= 0 || m["max_input_tokens"].(float64) <= 0 || m["max_output_tokens"].(float64) <= 0 {
@@ -119,13 +119,15 @@ func TestModelsAdvertiseContextAndReasoning(t *testing.T) {
 		} else if caps["reasoning"] != true {
 			t.Fatalf("reasoning not advertised: %#v", m)
 		}
-		if levels, ok := caps["supported_reasoning_levels"].([]any); !ok || len(levels) == 0 {
+		if levels, ok := caps["supported_reasoning_levels"].([]any); !ok || (len(levels) == 0 && caps["reasoning"] == true) {
 			t.Fatalf("capabilities missing supported reasoning levels: %#v", m)
 		}
-		if efforts, ok := caps["reasoning_efforts"].([]any); !ok || len(efforts) == 0 {
+		if efforts, ok := caps["reasoning_efforts"].([]any); !ok || (len(efforts) == 0 && caps["reasoning"] == true) {
 			t.Fatalf("capabilities missing object reasoning efforts: %#v", m)
-		} else if _, ok := efforts[0].(map[string]any); !ok {
-			t.Fatalf("reasoning efforts must be preset objects: %#v", efforts)
+		} else if len(efforts) > 0 {
+			if _, ok := efforts[0].(map[string]any); !ok {
+				t.Fatalf("reasoning efforts must be preset objects: %#v", efforts)
+			}
 		}
 	}
 	for i, m := range body.Models {

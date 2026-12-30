@@ -125,7 +125,7 @@ func TestOpenCodePlanningRetry(t *testing.T) {
 		{"请直接修改 a.txt", "我会先修改文件，然后验证。", "auto", read, 1, 1},
 		{"Update the file a.txt", "Done.", "auto", "NO_TOOL_NEEDED", 1, 0},
 		{"新建文件 a.txt", "我会处理。", "auto", `CALL_TOOL: unknown({})`, 1, 0},
-		{"修改文件", read, "auto", read, 0, 1},
+		{"修改文件", "```tool_call\n" + `{"name":"read","arguments":{"path":"a.txt"}}` + "\n```", "auto", read, 0, 1},
 		{"修改文件", "需要修改哪个文件？", "auto", read, 0, 0},
 		{"修改文件", read, "none", read, 0, 0},
 		{"如何修改文件？", "说明", "auto", read, 0, 0},

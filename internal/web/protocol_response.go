@@ -40,6 +40,12 @@ func putResponseBuffer(b *bytes.Buffer) {
 
 func openAIChoice(v map[string]any) (map[string]any, string) {
 	choices, _ := v["choices"].([]any)
+	if typed, ok := v["choices"].([]map[string]any); ok {
+		choices = make([]any, len(typed))
+		for i, c := range typed {
+			choices[i] = c
+		}
+	}
 	if len(choices) == 0 {
 		return nil, ""
 	}
