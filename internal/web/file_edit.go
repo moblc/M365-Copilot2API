@@ -61,6 +61,10 @@ func firstStringArg(args map[string]any, keys ...string) string {
 
 type fileEditTurn struct {
 	requested, canEdit, attempted, verified, denied bool
+	// A Codex patch can return {} even though the file was created. Its
+	// read-only follow-up must be a separate completed tool call.
+	verificationCall              *detectedToolCall
+	codexChecked, verifiedByCheck bool
 }
 
 func fileTool(name string) (direct, shell bool) {
@@ -92,7 +96,7 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 	for _, target := range editPath.FindAllString(strings.ReplaceAll(instruction, "\\", "/"), -1) {
 		targets[strings.TrimPrefix(target, "./")] = false
 	}
-	for _, e := range ledger.Completed {
+	for i, e := range ledger.Completed {
 		direct, shell := fileTool(e.Name)
 		if (direct || shell || e.Failed || len(e.Result) < 256 || strings.HasPrefix(e.Result, "[tool_error]")) && permissionDenied.MatchString(e.Result) {
 			turn.denied = true
@@ -120,10 +124,35 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 			destination = files.String()
 		}
 		turn.attempted = true
+		turn.verificationCall = nil
 		success := !e.Failed && editSuccess.MatchString(e.Result)
 		// An exit code or "OK" alone cannot show what a shell command changed.
 		if shell && !shellChangeResult.MatchString(e.Result) {
 			success = false
+		}
+		if shell && codexEmptyPatchResult(e) {
+			if files := codexCreatedFiles(firstStringArg(args, "input")); len(files) > 0 {
+				var paths []string
+				for _, f := range files {
+					paths = append(paths, f.path)
+				}
+				destination = strings.Join(paths, "\n")
+				if check := codexCheckCall(e, files, active, tools, choice); check != nil {
+					turn.codexChecked = true
+					for _, result := range ledger.Completed[i+1:] {
+						if result.Name == check.Name && canonicalToolArguments(result.Arguments) == canonicalToolArguments(string(check.Arguments)) {
+							success = codexCheckSucceeded(result, files)
+							turn.verifiedByCheck = turn.verifiedByCheck || success
+							check = nil
+							break
+						}
+					}
+					// Never replay a completed verification, including failures.
+					if check != nil && !ledger.hasCompleted(check.Name, string(check.Arguments)) {
+						turn.verificationCall = check
+					}
+				}
+			}
 		}
 		if len(targets) == 0 {
 			turn.verified = success
@@ -142,6 +171,9 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 		for _, ok := range targets {
 			turn.verified = turn.verified && ok
 		}
+	}
+	if !turn.requested || turn.denied || turn.verified {
+		turn.verificationCall = nil
 	}
 	return turn
 }

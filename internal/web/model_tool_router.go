@@ -154,12 +154,19 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 	return out, true
 }
 
-// resolveToolDecision is shared by streaming and JSON responses. Only the
-// model selects tools. The optional planner receives the same validation as
-// the initial decision, and cannot recursively trigger another request.
+// resolveToolDecision is shared by streaming and JSON responses. The model
+// selects normal tools; the only automatic follow-up is a bounded, read-only
+// check for a recognized patch with an ambiguous acknowledgement.
+// The optional planner cannot recursively trigger another request.
 func resolveToolDecision(text string, native []detectedToolCall, res chathub.Result, tools []map[string]any, choice any, turn fileEditTurn, ledger agentLedger, plan func() (chathub.Result, error)) ([]detectedToolCall, chathub.Result, bool) {
 	if len(tools) == 0 || normalizedToolChoiceMode(choice) == "none" {
 		return nil, res, false
+	}
+	if turn.verificationCall != nil && !turn.denied && !isContentPolicyBlock(text) {
+		calls, _ := validateDetectedToolCalls([]detectedToolCall{*turn.verificationCall}, tools, choice)
+		if len(calls) == 1 {
+			return calls, res, false
+		}
 	}
 	calls, rejected := validateDetectedToolCalls(native, tools, choice)
 	if len(calls) == 0 {
@@ -170,6 +177,9 @@ func resolveToolDecision(text string, native []detectedToolCall, res chathub.Res
 		var invalid []rejectedToolCall
 		calls, invalid = validateDetectedToolCalls(raw, tools, choice)
 		rejected = append(rejected, invalid...)
+	}
+	if turn.codexChecked {
+		calls = filterCompletedCalls(calls, ledger)
 	}
 	if len(calls) > 0 {
 		return calls, res, false

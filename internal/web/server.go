@@ -2723,8 +2723,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		answerPrompt = "[Account instructions]\n" + sp + "\n\n" + answerPrompt
 	}
 
-	// Normalize tools once. Selection is always made by the upstream model;
-	// the gateway only validates its structured decision and converts protocols.
+	// Normalize tools once. Normal tool selection is made by the upstream
+	// model; the gateway also handles bounded file-result verification.
 	toolMaps := make([]map[string]any, 0, len(body.Tools))
 	for _, tool := range body.Tools {
 		var f map[string]any
@@ -2745,6 +2745,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[mcp] tools=%d mcp_gateway=%s", len(toolMaps), mcpServerURL)
 	}
 	fileTurn := inspectFileEdit(active, activeLedger, toolMaps, body.ToolChoice)
+	if fileTurn.verified && fileTurn.verifiedByCheck {
+		hint := "\nFILE VERIFICATION: A separate read-only SHA-256 check matched the intended new file contents in this turn. Report the verified file creation without repeating it. Do not claim compilation or tests unless those tools also succeeded."
+		prompt += hint
+		answerPrompt += hint
+	} else if fileTurn.verificationCall != nil {
+		hint := "\nFILE VERIFICATION: The completed patch returned an empty acknowledgement. Do not repeat the edit or claim success until read-only verification returns."
+		prompt += hint
+		answerPrompt += hint
+	}
 	toolCfg := s.settings.get()
 	toolCfg.Scenario, toolCfg.LicenseType = effectiveScenarioAndLicense(body.Model, tone, toolCfg.Scenario, toolCfg.LicenseType)
 
