@@ -63,7 +63,7 @@ func TestAgentReplayCodexCreateFile(t *testing.T) {
 		t.Fatal("completed turn requested another planner")
 		return chathub.Result{}, nil
 	})
-	if len(calls) != 0 || bad || turn.checkedAnswer(f.Final) != f.Final {
+	if len(calls) != 0 || bad || turn.needsVerification() {
 		t.Fatalf("unexpected final turn: %+v", turn)
 	}
 }

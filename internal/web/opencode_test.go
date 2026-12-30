@@ -176,12 +176,9 @@ func TestOpenCodeFileEvidence(t *testing.T) {
 			})
 			turn := inspectFileEdit(active, buildAgentLedger(active), tools, "auto")
 			for _, text := range []string{"已修改完成。", "我修改了 a.txt。", "I updated a.txt."} {
-				if (turn.checkedAnswer(text) == text) != tc.confirmed || turn.shouldReplan(text, 0, "auto") != tc.retry {
+				if turn.verified != tc.confirmed || turn.shouldReplan(text, 0, "auto") != tc.retry {
 					t.Fatalf("unexpected %+v result %s", turn, tc.result)
 				}
-			}
-			if text := "权限不足，未能修改文件。"; turn.checkedAnswer(text) != text {
-				t.Fatal("lost failure detail")
 			}
 		})
 	}

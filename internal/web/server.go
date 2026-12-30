@@ -3132,7 +3132,7 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, body oaiReq,
 		}
 		finalText := pending.String()
 		if holdAnswer {
-			finalText = fileTurn.checkedAnswer(parseAgentAnswer(fullCandidateText, toolMaps, body.ToolChoice).Text)
+			finalText = parseAgentAnswer(fullCandidateText, toolMaps, body.ToolChoice).Text
 		}
 		if err := emitText(finalText); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
@@ -3336,7 +3336,7 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, body oaiReq,
 		_ = writeToolResponseWithText(w, id, model, false, body.shouldSendStreamUsage(), calls, toolResult, prose)
 		return
 	}
-	res.Text = fileTurn.checkedAnswer(parseAgentAnswer(res.Text, toolMaps, body.ToolChoice).Text)
+	res.Text = parseAgentAnswer(res.Text, toolMaps, body.ToolChoice).Text
 	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)
 	res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
 	res.Reasoning = sanitizePublicReasoningText(res.Reasoning)

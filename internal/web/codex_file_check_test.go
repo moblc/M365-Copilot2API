@@ -137,7 +137,7 @@ func TestCodexEmptyPatchReadOnlyConfirmation(t *testing.T) {
 			} {
 				req.Input = append(input, map[string]any{"type": "function_call_output", "call_id": calls[0].ID, "output": tc.result})
 				after, l := codexInspectReplay(t, req, tools, "auto")
-				if after.verified != tc.verified || after.verificationCall != nil || (after.checkedAnswer(answer) == answer) != tc.verified {
+				if after.verified != tc.verified || after.verificationCall != nil || after.needsVerification() == tc.verified {
 					t.Fatalf("result=%s turn=%+v", tc.result, after)
 				}
 				// A model must not issue the completed mutation or the completed check again.

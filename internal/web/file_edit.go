@@ -14,7 +14,6 @@ var (
 	editExcluded    = regexp.MustCompile(`(?i)(如何|怎么|为什么|什么原因|能否|能不能|是否|会不会|可以.{0,24}吗|吗[?？]?$|不要|别改|不改|不用改|无需|只读|只看|仅查看|只[需要]?(给|分析|解释|检查|查看|提供)|先不|暂不|\b(how (do|can|to|would|should)|why|read.only|do not|don['’]t|without (changing|modifying|editing)|explain|show me (how|an example)|what (does|is|if)|example only|plan only|dry.run)\b)`)
 	editFailure     = regexp.MustCompile(`(?i)(\b(denied|rejected|cancelled|canceled|aborted|skipped|failed|unsuccessful|not (?:applied|written|updated|created|modified|saved|changed|successful)|no changes|nothing to (change|edit)|no files (modified|changed))\b|tool_error|失败|拒绝|取消|未修改|未写入|未成功|未应用|未更新|未完成|无更改|没有更改|"(success|ok|changed)"\s*:\s*false|"(isError|is_error)"\s*:\s*true|"exit_?code"\s*:\s*-?[1-9]|"error"\s*:\s*["{])`)
 	editSuccess     = regexp.MustCompile(`(?i)(\b(success(?:ful(?:ly)?)?|done|ok|applied|written|wrote|created|edited|modified|updated|saved|replaced|deleted|completed)\b|成功|已(写入|保存|修改|更新|创建|应用|替换|删除)|"(ok|success|changed)"\s*:\s*true)`)
-	editClaim       = regexp.MustCompile(`(?i)(已.{0,40}(改|写|修|完成|更新|保存|创建|新建|添加|替换|删除|应用|实现|处理|调整|搞定|重构)|(完成|修改|更改|修复|创建|更新|写入|删除|替换|添加|保存)(了|成功|完毕)|改好|改完|搞定|^\s*完成[。！!\s]*$|\b(done|edited|changed|modified|updated|fixed|saved|wrote|applied|implemented|patched|replaced|added|rewritten|refactored)\b)`)
 	shellMutation   = regexp.MustCompile(`(?i)(>>?|\b(tee|touch|apply_patch|set-content|add-content|out-file|writefile(sync)?|write_text|write_bytes)\b|\bsed\s+-i)`)
 )
 
@@ -186,13 +185,6 @@ func inspectFileEdit(active []oaiMsg, ledger agentLedger, tools []map[string]any
 
 func (turn fileEditTurn) needsVerification() bool {
 	return (turn.requested || turn.attempted) && !turn.verified
-}
-
-func (turn fileEditTurn) checkedAnswer(text string) string {
-	if turn.needsVerification() && (editClaim.MatchString(text) || unsupportedSuccess.MatchString(text)) {
-		return text + "\n\n（网关提示：工具结果未能独立确认全部文件变更，请以客户端实际文件状态为准。）"
-	}
-	return text
 }
 
 func (turn fileEditTurn) shouldReplan(text string, rejected int, choice any) bool {
