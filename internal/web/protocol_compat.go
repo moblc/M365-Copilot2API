@@ -16,6 +16,7 @@ type responsesRequest struct {
 	Input              any              `json:"input"`
 	Tools              []map[string]any `json:"tools,omitempty"`
 	ToolChoice         any              `json:"tool_choice,omitempty"`
+	ParallelToolCalls  *bool            `json:"parallel_tool_calls,omitempty"`
 	Stream             bool             `json:"stream,omitempty"`
 	User               string           `json:"user,omitempty"`
 	Reasoning          *reasoningConfig `json:"reasoning,omitempty"`
@@ -29,10 +30,10 @@ type responsesRequest struct {
 	Metadata           *oaiMetadata     `json:"metadata,omitempty"`
 }
 
-const customExecWorkspaceInstruction = `You are operating through the caller's local OpenCode execution bridge. Never use, request, or mention Microsoft 365/Copilot native tools. The only permitted execution tool is the caller-provided custom exec tool, which can read, create, and edit any project file directly (for example via node, python, cat, or shell scripts). Never claim you lack file-editing tools — use exec to inspect and modify files directly. The executor already starts in the caller-selected project workspace. Use relative paths only; never guess, cd to, or write under /root, /workspace, /tmp, or any other absolute project path. Inspect pwd and ls before changes. Do not create files outside the current working directory. Never claim a file was created, modified, or verified until custom exec returns a successful result. After every execution, use custom exec to verify the result.`
+const customExecWorkspaceInstruction = `The caller provides a custom exec tool. Follow its declared input format, workspace boundaries and permission rules. Prefer dedicated file tools when available. Use relative paths within the caller-selected workspace and never guess the working directory. Report changes only after successful, matching tool results.`
 
 func (r responsesRequest) openAI() (oaiReq, error) {
-	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: r.ToolChoice, User: r.User, PromptCacheKey: strings.TrimSpace(r.PromptCacheKey)}
+	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: r.ToolChoice, ParallelToolCalls: r.ParallelToolCalls, User: r.User, PromptCacheKey: strings.TrimSpace(r.PromptCacheKey)}
 	if conv := strings.TrimSpace(r.Conversation); conv != "" && !r.NewConversation {
 		o.SessionKey = conv
 	}
@@ -150,16 +151,8 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 	for _, t := range r.Tools {
 		typ, _ := t["type"].(string)
 		name, _ := t["name"].(string)
-		if typ == "custom" && name == "exec" {
+		if typ == "custom" && name == "exec" && toolChoiceAllows(o.ToolChoice, name) {
 			hasCustomExec = true
-			break
-		}
-	}
-	for _, t := range r.Tools {
-		typ, _ := t["type"].(string)
-		name, _ := t["name"].(string)
-		if hasCustomExec && !(typ == "custom" && name == "exec") {
-			continue
 		}
 		f := map[string]any{"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
 		if typ == "custom" {
@@ -412,6 +405,10 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 			o.ToolChoice = "none"
 		}
 	case map[string]any:
+		if disabled, ok := c["disable_parallel_tool_use"].(bool); ok {
+			parallel := !disabled
+			o.ParallelToolCalls = &parallel
+		}
 		switch c["type"] {
 		case "auto":
 			o.ToolChoice = "auto"

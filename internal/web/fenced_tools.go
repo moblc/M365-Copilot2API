@@ -130,6 +130,8 @@ func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool
 		{"write", "write_file", "create_file", "write_to_file", "save_file", "file_write"},
 		{"read", "read_file", "view_file", "cat_file", "file_read"},
 		{"edit", "edit_file", "str_replace", "replace_in_file", "file_edit", "str_replace_editor"},
+		{"patch", "apply_patch", "applypatch"},
+		{"shell", "bash", "sh", "exec_command", "run_command", "run_shell_command"},
 		{"glob", "find_files", "list_files", "list_dir"},
 		{"grep", "search_files", "ripgrep"},
 		{"skill", "load_skill", "use_skill"},
@@ -147,14 +149,18 @@ func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool
 		if !inGroup {
 			continue
 		}
+		match := ""
 		for declared := range allowed {
-			dLow := strings.ToLower(declared)
 			for _, g := range group {
-				if dLow == g {
-					return declared, true
+				if strings.EqualFold(declared, g) {
+					if match != "" {
+						return "", false
+					}
+					match = declared
 				}
 			}
 		}
+		return match, match != ""
 	}
 	return "", false
 }
@@ -404,12 +410,8 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 	fn := toolFunction(toolName, tools)
 	typ := toolType(toolName, tools)
 	key := "command"
-	allowExtra := true
 	if fn != nil {
 		if params, ok := fn["parameters"].(map[string]any); ok {
-			if ap, ok := params["additionalProperties"].(bool); ok && !ap {
-				allowExtra = false
-			}
 			if props, ok := params["properties"].(map[string]any); ok {
 				for _, cand := range []string{"command", "cmd", "input", "code", "script", "body", "text"} {
 					if _, exists := props[cand]; exists {
@@ -426,12 +428,11 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 		}
 	}
 	payload := map[string]any{key: cmd}
-	if allowExtra && extra != nil && key == "command" {
-		if extra["timeout"] != nil {
-			payload["timeout"] = extra["timeout"]
-		}
-		if extra["workdir"] != nil {
-			payload["workdir"] = extra["workdir"]
+	// Keep caller metadata even for strict schemas. Normalization below
+	// maps aliases and discards undeclared keys when the schema requires it.
+	for _, k := range []string{"timeout", "workdir", "workDir", "working_directory", "workingDirectory", "cwd", "description", "background"} {
+		if extra[k] != nil && k != key {
+			payload[k] = extra[k]
 		}
 	}
 	if fn != nil {
@@ -442,12 +443,12 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 }
 
 var bodyParamOrder = []string{
-	"content", "contents", "command", "cmd", "code", "body", "script", "text", "input", "patch", "query", "data",
+	"content", "contents", "command", "cmd", "code", "body", "script", "text", "input", "patchText", "patch_text", "patch", "query", "data",
 }
 
 // matchDeclaredPropKey resolves a header key written by the model (e.g. "path")
 // to the property name declared in the tool's schema (e.g. "file_path").
-func matchDeclaredPropKey(key string, props map[string]any, bodyParam string) (string, bool) {
+func matchDeclaredPropKey(key string, props map[string]any) (string, bool) {
 	if _, ok := props[key]; ok {
 		return key, true
 	}
@@ -457,11 +458,15 @@ func matchDeclaredPropKey(key string, props map[string]any, bodyParam string) (s
 			return k, true
 		}
 	}
-	pathAliases := map[string]bool{"path": true, "file_path": true, "filepath": true, "filename": true, "file": true, "target_file": true}
-	if pathAliases[low] {
-		for _, cand := range []string{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"} {
-			if _, ok := props[cand]; ok && (cand != bodyParam || len(props) == 1) {
-				return cand, true
+	for _, group := range toolArgumentAliases {
+		for _, alias := range group {
+			if !strings.EqualFold(alias, key) {
+				continue
+			}
+			for _, candidate := range group {
+				if _, ok := props[candidate]; ok {
+					return candidate, true
+				}
 			}
 		}
 	}
@@ -518,7 +523,7 @@ func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string
 		}
 		key := strings.TrimSpace(line[:colon])
 		val := strings.TrimSpace(line[colon+1:])
-		mappedKey, ok := matchDeclaredPropKey(key, props, bodyParam)
+		mappedKey, ok := matchDeclaredPropKey(key, props)
 		if !ok {
 			break
 		}
@@ -580,11 +585,16 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				continue
 			}
 			converted := name
-			if !namedExecutor {
+			if namedExecutor {
+				converted, _ = resolveDeclaredToolName(name, allowed)
+			} else {
 				if shell == "" {
 					continue
 				}
 				converted = shell
+			}
+			if !toolChoiceAllows(choice, converted) {
+				continue
 			}
 			if obj, ok := v.(map[string]any); ok {
 				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {

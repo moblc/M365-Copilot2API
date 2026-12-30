@@ -38,21 +38,20 @@ func TestResponsesParsesCodexAdditionalTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openAI: %v", err)
 	}
-	// Codex ships a custom `exec` tool that orchestrates the rest, so the
-	// gateway declares exec alone and injects the exec contract as a system
-	// message. What matters here is that something callable is declared at all:
-	// before the namespace was unwrapped this list was empty.
-	if len(o.Tools) != 1 {
-		t.Fatalf("tools=%#v, want the namespaced exec tool", o.Tools)
+	// A namespaced custom executor must not hide sibling file tools.
+	if len(o.Tools) != 2 {
+		t.Fatalf("expected both tools, got %d", len(o.Tools))
 	}
-	var f struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(o.Tools[0].Function, &f); err != nil {
-		t.Fatalf("tool function: %v", err)
-	}
-	if f.Name != "exec" {
-		t.Fatalf("tool name=%q, want exec", f.Name)
+	for i, want := range []string{"exec", "read_file"} {
+		var f struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(o.Tools[i].Function, &f); err != nil {
+			t.Fatal(err)
+		}
+		if f.Name != want {
+			t.Fatalf("tool %d=%q, want %q", i, f.Name, want)
+		}
 	}
 	if len(o.Messages) == 0 || o.Messages[0].Role != "system" {
 		t.Fatalf("exec contract not injected: %#v", o.Messages)

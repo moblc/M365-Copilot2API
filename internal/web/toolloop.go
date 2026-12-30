@@ -96,6 +96,21 @@ func coerceStringForSchema(raw string, propSchema map[string]any) (any, bool) {
 	return nil, false
 }
 
+var toolArgumentAliases = [][]string{
+	{"input", "command", "cmd", "code", "script"},
+	{"input", "patchText", "patch_text", "patch"},
+	{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"},
+	{"content", "contents", "text", "body", "data"},
+	{"oldString", "old_string", "old_str", "old", "search", "target"},
+	{"newString", "new_string", "new_str", "new", "replace", "replacement"},
+	{"replaceAll", "replace_all"},
+	{"skill", "skill_name", "name"},
+	{"query", "q", "search_query", "keyword", "keywords"},
+	{"pattern", "regex", "regexp", "glob"},
+	{"url", "uri", "link", "href"},
+	{"workdir", "workDir", "cwd", "workingDirectory", "working_directory", "directory", "dir"},
+}
+
 // normalizeToolArgsForSchema maps common synonymous command/patch argument keys
 // (e.g. "command"/"cmd"/"patch" -> "input") when a tool's schema requires one
 // specific key, coerces stringified scalars/JSON from fenced templates, fills
@@ -114,19 +129,7 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 		return false
 	}
 	changed := false
-	aliasGroups := [][]string{
-		{"input", "command", "cmd", "code", "script", "patch", "patchText"},
-		{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"},
-		{"content", "contents", "text", "body", "data"},
-		{"old_string", "old_str", "old", "search", "target"},
-		{"new_string", "new_str", "new", "replace", "replacement"},
-		{"skill", "skill_name", "name"},
-		{"query", "q", "search_query", "keyword", "keywords"},
-		{"pattern", "regex", "regexp", "glob"},
-		{"url", "uri", "link", "href"},
-		{"workdir", "cwd", "working_directory", "directory", "dir"},
-	}
-	for _, group := range aliasGroups {
+	for _, group := range toolArgumentAliases {
 		var targetKey string
 		for _, k := range group {
 			if _, declared := props[k]; declared {
@@ -236,7 +239,11 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 func validateDetectedToolCalls(calls []detectedToolCall, tools []map[string]any, choice any) ([]detectedToolCall, []rejectedToolCall) {
 	valid := make([]detectedToolCall, 0, len(calls))
 	rejected := make([]rejectedToolCall, 0)
+	allowed := allowedToolNames(tools)
 	for _, call := range calls {
+		if resolved, ok := resolveDeclaredToolName(call.Name, allowed); ok {
+			call.Name = resolved
+		}
 		fn := toolFunction(call.Name, tools)
 		if fn == nil {
 			rejected = append(rejected, rejectedToolCall{Name: call.Name, Reason: "tool was not declared by the client"})
@@ -245,6 +252,14 @@ func validateDetectedToolCalls(calls []detectedToolCall, tools []map[string]any,
 		if !toolChoiceAllows(choice, call.Name) {
 			rejected = append(rejected, rejectedToolCall{Name: call.Name, Reason: "tool_choice does not allow this tool"})
 			continue
+		}
+		// Both native streams and stored events may wrap an argument object
+		// in a JSON string. Unwrap only an object, never arbitrary text.
+		if len(call.Arguments) > 0 && call.Arguments[0] == '"' {
+			var raw string
+			if json.Unmarshal(call.Arguments, &raw) == nil && strings.HasPrefix(strings.TrimSpace(raw), "{") {
+				call.Arguments = json.RawMessage(raw)
+			}
 		}
 		args := map[string]any{}
 		if len(call.Arguments) == 0 || string(call.Arguments) == "null" {

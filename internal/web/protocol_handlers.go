@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -91,49 +90,9 @@ func sessionHashPrefix(s string) string {
 	return hex.EncodeToString(h[:])[:8]
 }
 
-type pipeResponseWriter struct {
-	h      http.Header
-	w      *io.PipeWriter
-	status int
-}
-
-func (p *pipeResponseWriter) Header() http.Header { return p.h }
-func (p *pipeResponseWriter) WriteHeader(n int) {
-	if p.status == 0 {
-		p.status = n
-	}
-}
-func (p *pipeResponseWriter) Write(b []byte) (int, error) {
-	if p.status == 0 {
-		p.status = 200
-	}
-	return p.w.Write(b)
-}
-func (p *pipeResponseWriter) Flush() {}
-
 // streamResponsesAdapter converts the internal OpenAI SSE incrementally instead
 // of buffering the entire completion in httptest.ResponseRecorder.
-func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string) {
-	o.Stream = true
-	b, _ := json.Marshal(o)
-	r2 := r.Clone(r.Context())
-	r2.Method = http.MethodPost
-	r2.Body = io.NopCloser(bytes.NewReader(b))
-	r2.ContentLength = int64(len(b))
-	pr, pw := io.Pipe()
-	irw := &pipeResponseWriter{h: make(http.Header), w: pw}
-	innerDone := make(chan struct{})
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[responses] inner goroutine panic: %v", r)
-			}
-			_ = pw.Close()
-			close(innerDone)
-		}()
-		s.openaiChat(irw, r2)
-	}()
-
+func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, chat http.HandlerFunc) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -145,164 +104,96 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	created := time.Now().Unix()
 	emit("response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": model, "output": []any{}}})
 
+	// Chat tool indices are local to tool_calls. Responses indices cover
+	// every output item, including a message preceding the first tool.
+	type outputItem struct {
+		index                  int
+		id, kind, callID, name string
+		args                   strings.Builder
+	}
+	var items []*outputItem
+	calls := map[int]*outputItem{}
+	var message *outputItem
 	var text strings.Builder
-	messageID := "msg_" + uuid.NewString()
-	contentID := "txt_" + uuid.NewString()
-	textStarted := false
-	type tcState struct {
-		ID, Name, Args, Type string
-		ItemID               string
-	}
-	calls := map[int]*tcState{}
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 4096), 2<<20)
-	for scanner.Scan() {
-		if r.Context().Err() != nil {
-			return
-		}
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
-			continue
-		}
-		var chunk map[string]any
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
-			continue
-		}
-		choices, _ := chunk["choices"].([]any)
-		if len(choices) == 0 {
-			continue
-		}
-		choice, _ := choices[0].(map[string]any)
-		delta, _ := choice["delta"].(map[string]any)
-		if content, ok := delta["content"].(string); ok && content != "" {
-			text.WriteString(content)
-			if !textStarted {
-				textStarted = true
-				emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": 0, "item": map[string]any{"type": "message", "id": messageID, "role": "assistant", "status": "in_progress", "content": []any{map[string]any{"type": "output_text", "id": contentID, "text": "", "annotations": []any{}}}}})
+	failure := relayChatStream(r, o, chat, func(delta chatDelta) {
+		if delta.Content != "" {
+			if message == nil {
+				message = &outputItem{index: len(items), id: "msg_" + uuid.NewString(), kind: "message"}
+				items = append(items, message)
+				item := map[string]any{"type": "message", "id": message.id, "role": "assistant", "status": "in_progress", "content": []any{map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}}
+				emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": message.index, "item": item})
 			}
-			emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": messageID, "delta": content})
+			text.WriteString(delta.Content)
+			emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": message.index, "content_index": 0, "item_id": message.id, "delta": delta.Content})
 		}
-		if rawCalls, ok := delta["tool_calls"].([]any); ok {
-			for _, raw := range rawCalls {
-				tc, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				idxFloat, ok := tc["index"].(float64)
-				if !ok {
-					continue
-				}
-				idx := int(idxFloat)
-				st := calls[idx]
-				typ := "function"
-				if v, ok := tc["type"].(string); ok && v == "custom" {
-					typ = "custom"
-				}
-				// Resolve call identity before emitting the added frame so
-				// Responses clients receive a usable function_call item with
-				// call_id/name already set (issue #77).
-				callID, _ := tc["id"].(string)
-				fn, _ := tc["function"].(map[string]any)
-				name, _ := fn["name"].(string)
-				args, _ := fn["arguments"].(string)
-				if st == nil {
-					prefix := "fc_"
-					item := map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": "", "status": "in_progress"}
-					if typ == "custom" {
-						prefix = "ctc_"
-						item = map[string]any{"type": "custom_tool_call", "call_id": callID, "name": name, "input": "", "status": "in_progress"}
-					}
-					st = &tcState{ItemID: prefix + uuid.NewString(), Type: typ, ID: callID, Name: name}
-					calls[idx] = st
-					item["id"] = st.ItemID
-					emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": item})
-				} else {
-					if callID != "" {
-						st.ID = callID
-					}
-					if name != "" {
-						st.Name += name
-					}
-				}
-				if args != "" {
-					st.Args += args
-					if st.Type != "custom" {
-						emit("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "output_index": idx, "item_id": st.ItemID, "delta": args})
-					}
-				}
-			}
-		}
-	}
-	<-innerDone
-	if scanner.Err() != nil || irw.status >= http.StatusBadRequest {
-		status := irw.status
-		if status == 0 {
-			status = http.StatusBadGateway
-		}
-		emit("response.failed", map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"id": id, "object": "response", "status": "failed", "model": model,
-				"error": map[string]any{"code": status, "message": "inner chat request failed"},
-			},
-		})
-		return
-	}
-	if len(calls) == 0 && strings.TrimSpace(text.String()) == "" {
-		// Never leave a Responses stream after response.created without a
-		// terminal event: clients otherwise render this as a successful blank
-		// answer and may reuse an incomplete response on the next turn.
-		emit("response.failed", map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"id": id, "object": "response", "status": "failed", "model": model,
-				"error": map[string]any{"code": "empty_upstream_response", "message": "ChatHub returned no text or tool call"},
-			},
-		})
-		return
-	}
-	output := []any{}
-	if len(calls) > 0 {
-		keys := make([]int, 0, len(calls))
-		for k := range calls {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, i := range keys {
-			st := calls[i]
+		for _, tc := range delta.Tools {
+			st := calls[tc.Index]
 			if st == nil {
-				continue
+				kind, prefix, field := "function_call", "fc_", "arguments"
+				if tc.Type == "custom" {
+					kind, prefix, field = "custom_tool_call", "ctc_", "input"
+				}
+				st = &outputItem{index: len(items), id: prefix + uuid.NewString(), kind: kind, callID: tc.ID, name: tc.Function.Name}
+				calls[tc.Index] = st
+				items = append(items, st)
+				item := map[string]any{"type": kind, "id": st.id, "call_id": st.callID, "name": st.name, field: "", "status": "in_progress"}
+				emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": st.index, "item": item})
+			} else {
+				if tc.ID != "" {
+					st.callID = tc.ID
+				}
+				st.name += tc.Function.Name
 			}
-			if st.Type == "custom" {
-				input := customToolInput(st.Args)
-				item := map[string]any{"type": "custom_tool_call", "id": st.ItemID, "call_id": st.ID, "name": st.Name, "input": input, "status": "completed"}
-				output = append(output, item)
-				emit("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "output_index": i, "item_id": item["id"], "delta": input})
-				emit("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "output_index": i, "item_id": item["id"], "input": input})
-				emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})
-				continue
+			if args := tc.Function.Arguments; args != "" {
+				st.args.WriteString(args)
+				if st.kind == "function_call" {
+					emit("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "output_index": st.index, "item_id": st.id, "delta": args})
+				}
 			}
-			item := map[string]any{"type": "function_call", "id": st.ItemID, "call_id": st.ID, "name": st.Name, "arguments": st.Args, "status": "completed"}
-			output = append(output, item)
-			emit("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "output_index": i, "item_id": st.ItemID, "arguments": st.Args})
-			emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})
 		}
-	} else {
-		item := map[string]any{"type": "message", "id": messageID, "role": "assistant", "status": "in_progress", "content": []any{map[string]any{"type": "output_text", "id": contentID, "text": "", "annotations": []any{}}}}
+	})
+	if r.Context().Err() != nil {
+		return
+	}
+	if failure != nil {
+		emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{
+			"id": id, "object": "response", "status": "failed", "model": model,
+			"error": map[string]any{"code": failure.Code, "message": failure.Message},
+		}})
+		return
+	}
+	output := make([]any, 0, len(items))
+	var storedToolCalls []map[string]any
+	var usage strings.Builder
+	usage.WriteString(text.String())
+	for _, st := range items {
+		item := map[string]any{"type": st.kind, "id": st.id, "status": "completed"}
+		if st == message {
+			item["role"] = "assistant"
+			item["content"] = []any{map[string]any{"type": "output_text", "text": text.String(), "annotations": []any{}}}
+			emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "output_index": st.index, "content_index": 0, "item_id": st.id, "text": text.String()})
+		} else {
+			args := st.args.String()
+			item["call_id"], item["name"] = st.callID, st.name
+			typ := "function"
+			if st.kind == "custom_tool_call" {
+				typ = "custom"
+				input := customToolInput(args)
+				item["input"] = input
+				emit("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "output_index": st.index, "item_id": st.id, "delta": input})
+				emit("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "output_index": st.index, "item_id": st.id, "input": input})
+			} else {
+				item["arguments"] = args
+				emit("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "output_index": st.index, "item_id": st.id, "arguments": args})
+			}
+			storedToolCalls = append(storedToolCalls, map[string]any{"id": st.callID, "type": typ, "function": map[string]any{"name": st.name, "arguments": args}})
+			usage.WriteString(st.name)
+			usage.WriteString(args)
+		}
 		output = append(output, item)
-		if !textStarted {
-			emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
-			emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": messageID, "delta": text.String()})
-		}
-		emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "output_index": 0, "content_index": 0, "item_id": messageID, "text": text.String()})
-		item["status"] = "completed"
-		item["content"] = []any{map[string]any{"type": "output_text", "id": contentID, "text": text.String(), "annotations": []any{}}}
-		emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item})
+		emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": st.index, "item": item})
 	}
-	usageOutput := text.String()
-	for _, call := range calls {
-		usageOutput += call.Name + call.Args
-	}
+	usageOutput := usage.String()
 	estimate := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, usageOutput)
 	// Persist the streamed response node so a follow-up request carrying
 	// previous_response_id can resolve its parent history and pending tool calls.
@@ -319,31 +210,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	nsKey := responseNamespace(tenant, o.User, sessionID)
 	stored := append([]oaiMsg(nil), o.Messages...)
 	storedTools := append([]chathub.Tool(nil), o.Tools...)
-	var storedToolCalls []map[string]any
-	if len(calls) > 0 {
-		keys := make([]int, 0, len(calls))
-		for k := range calls {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, k := range keys {
-			st := calls[k]
-			if st == nil {
-				continue
-			}
-			storedToolCalls = append(storedToolCalls, map[string]any{
-				"id":   st.ID,
-				"type": st.Type,
-				"function": map[string]any{
-					"name":      st.Name,
-					"arguments": st.Args,
-				},
-			})
-		}
-		stored = append(stored, oaiMsg{Role: "assistant", Content: text.String(), ToolCalls: storedToolCalls})
-	} else if text.Len() > 0 {
-		stored = append(stored, oaiMsg{Role: "assistant", Content: text.String()})
-	}
+	stored = append(stored, oaiMsg{Role: "assistant", Content: text.String(), ToolCalls: storedToolCalls})
 	toolCallsMap := buildRespToolCallsMap(storedToolCalls)
 	s.responseMu.Lock()
 	bucket := s.responseMessages[nsKey]
@@ -497,7 +364,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		o.PromptCacheKey = "respchain_" + uuid.NewString()
 	}
 	if body.Stream {
-		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"))
+		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), s.openaiChat)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
@@ -549,7 +416,8 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 						converted = append(converted, m)
 					}
 				}
-				stored = append(stored, oaiMsg{Role: "assistant", ToolCalls: converted})
+				text, _ := msg["content"].(string)
+				stored = append(stored, oaiMsg{Role: "assistant", Content: text, ToolCalls: converted})
 				storedToolCalls = converted
 			} else {
 				if text, _ := msg["content"].(string); text != "" {
@@ -602,27 +470,7 @@ func responsesOutputHasContent(src map[string]any) bool {
 // Anthropic Messages SSE events (message_start -> content_block_start/delta/stop
 // -> message_delta -> message_stop) so /v1/messages clients stream token-by-token
 // instead of buffering the entire turn in httptest.ResponseRecorder.
-func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, startedAt time.Time) {
-	o.Stream = true
-	b, _ := json.Marshal(o)
-	r2 := r.Clone(r.Context())
-	r2.Method = http.MethodPost
-	r2.Body = io.NopCloser(bytes.NewReader(b))
-	r2.ContentLength = int64(len(b))
-	pr, pw := io.Pipe()
-	irw := &pipeResponseWriter{h: make(http.Header), w: pw}
-	innerDone := make(chan struct{})
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				log.Printf("[anthropic-stream] inner goroutine panic: %v", rec)
-			}
-			_ = pw.Close()
-			close(innerDone)
-		}()
-		s.openaiChat(irw, r2)
-	}()
-
+func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, startedAt time.Time, chat http.HandlerFunc) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -668,32 +516,14 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 	}
 
 	type anthTC struct {
-		ID, Name, Args string
+		ID, Name string
+		Args     strings.Builder
 	}
 	calls := map[int]*anthTC{}
 	var outText strings.Builder
 
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 4096), 2<<20)
-	for scanner.Scan() {
-		if r.Context().Err() != nil {
-			return
-		}
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
-			continue
-		}
-		var chunk map[string]any
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
-			continue
-		}
-		choices, _ := chunk["choices"].([]any)
-		if len(choices) == 0 {
-			continue
-		}
-		choice, _ := choices[0].(map[string]any)
-		delta, _ := choice["delta"].(map[string]any)
-		if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" {
+	failure := relayChatStream(r, o, chat, func(delta chatDelta) {
+		if reasoning := delta.Reasoning; reasoning != "" {
 			ensureStarted()
 			if openBlockType != "thinking" {
 				closeOpenBlock()
@@ -710,7 +540,7 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 				"delta": map[string]any{"type": "thinking_delta", "thinking": reasoning},
 			})
 		}
-		if content, ok := delta["content"].(string); ok && content != "" {
+		if content := delta.Content; content != "" {
 			outText.WriteString(content)
 			ensureStarted()
 			if openBlockType != "text" {
@@ -728,40 +558,28 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 				"delta": map[string]any{"type": "text_delta", "text": content},
 			})
 		}
-		if rawCalls, ok := delta["tool_calls"].([]any); ok {
-			for _, raw := range rawCalls {
-				tc, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				idxFloat, _ := tc["index"].(float64)
-				idx := int(idxFloat)
-				st := calls[idx]
-				if st == nil {
-					st = &anthTC{}
-					calls[idx] = st
-				}
-				if cid, _ := tc["id"].(string); cid != "" {
-					st.ID = cid
-				}
-				if fn, ok := tc["function"].(map[string]any); ok {
-					if n, _ := fn["name"].(string); n != "" {
-						st.Name += n
-					}
-					if a, _ := fn["arguments"].(string); a != "" {
-						st.Args += a
-					}
-				}
+		for _, tc := range delta.Tools {
+			st := calls[tc.Index]
+			if st == nil {
+				st = &anthTC{}
+				calls[tc.Index] = st
 			}
+			if tc.ID != "" {
+				st.ID = tc.ID
+			}
+			st.Name += tc.Function.Name
+			st.Args.WriteString(tc.Function.Arguments)
 		}
+	})
+	if r.Context().Err() != nil || aborted {
+		return
 	}
-	<-innerDone
-	if !started && irw.status >= http.StatusBadRequest {
-		status := irw.status
-		if status == 0 {
-			status = http.StatusBadGateway
+	if failure != nil {
+		if !started {
+			writeAnthropicError(w, failure.Status, "api_error", failure.Message)
+		} else {
+			emit("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": failure.Message, "code": failure.Code}})
 		}
-		writeAnthropicError(w, status, "api_error", "upstream protocol error")
 		return
 	}
 	ensureStarted()
@@ -780,7 +598,8 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 			if st == nil {
 				continue
 			}
-			outText.WriteString(st.Name + st.Args)
+			outText.WriteString(st.Name)
+			outText.WriteString(st.Args.String())
 			bIdx := nextBlockIdx
 			nextBlockIdx++
 			callID := st.ID
@@ -791,7 +610,7 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 				"type": "content_block_start", "index": bIdx,
 				"content_block": map[string]any{"type": "tool_use", "id": callID, "name": st.Name, "input": map[string]any{}},
 			})
-			argsJSON := st.Args
+			argsJSON := st.Args.String()
 			if strings.TrimSpace(argsJSON) == "" {
 				argsJSON = "{}"
 			}
@@ -801,12 +620,6 @@ func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, 
 			})
 			emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": bIdx})
 		}
-	} else if nextBlockIdx == 0 {
-		emit("content_block_start", map[string]any{
-			"type": "content_block_start", "index": 0,
-			"content_block": map[string]any{"type": "text", "text": ""},
-		})
-		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 	}
 
 	finalEst := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, outText.String())
@@ -847,7 +660,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Stream {
-		s.streamAnthropicAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), startedAt)
+		s.streamAnthropicAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), startedAt, s.openaiChat)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)

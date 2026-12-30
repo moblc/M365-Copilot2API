@@ -25,20 +25,21 @@ func TestResponsesCustomExecToOpenAI(t *testing.T) {
 	}
 }
 
-func TestResponsesCustomExecIsExclusiveTool(t *testing.T) {
+func TestResponsesCustomExecPreservesOtherTools(t *testing.T) {
 	r := responsesRequest{Input: "edit the project", Tools: []map[string]any{
 		{"type": "custom", "name": "exec", "description": "local execution"},
-		{"type": "function", "name": "m365_search", "description": "native search"},
+		{"type": "function", "name": "edit", "description": "edit a file"},
+		{"type": "custom", "name": "apply_patch"},
 	}}
 	o, err := r.openAI()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(o.Tools) != 1 || o.Tools[0].Type != "custom" {
-		t.Fatalf("tools=%#v, want only custom exec", o.Tools)
+	if len(o.Tools) != 3 || o.Tools[0].Type != "custom" || o.Tools[1].Type != "function" || !containsJSON(o.Tools[1].Function, "edit") || o.Tools[2].Type != "custom" || !containsJSON(o.Tools[2].Function, "apply_patch") {
+		t.Fatalf("tool list changed: %#v", o.Tools)
 	}
-	if !strings.Contains(fmt.Sprint(o.Messages[0].Content), "Never use") {
-		t.Fatalf("missing native-tool prohibition: %#v", o.Messages)
+	if strings.Contains(fmt.Sprint(o.Messages[0].Content), "only permitted execution tool") {
+		t.Fatal("exec excluded other tools in the system prompt")
 	}
 }
 
@@ -175,9 +176,9 @@ func TestAnthropicClaudeCodeMultiTurnToolAndImageResultUnification(t *testing.T)
 	}
 
 	r := anthropicRequest{
-		Model:    "claude-sonnet-4-5",
-		System:   []any{map[string]any{"type": "text", "text": "You are Claude Code."}},
-		Thinking: map[string]any{"type": "enabled", "budget_tokens": float64(16000)},
+		Model:      "claude-sonnet-4-5",
+		System:     []any{map[string]any{"type": "text", "text": "You are Claude Code."}},
+		Thinking:   map[string]any{"type": "enabled", "budget_tokens": float64(16000)},
 		ToolChoice: "any",
 		Metadata: map[string]any{
 			"user_id": "user_hash_account_uuid_session_claude99887766",

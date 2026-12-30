@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"m365-copilot2api/internal/chathub"
 )
 
 func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) string {
@@ -15,8 +17,9 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Resolve references to the current project from the supplied history, workspace and environment context. For questions about project implementation, use an available read/search/list tool before answering; do not ask for a project name or path already supplied. Do not invent a workspace path or claim access without tool results.
 - Validate all arguments against the tool's schema
 - Do not invent tools that are not in the list
-- When the user asks you to implement, modify, enhance, fix, create, or inspect code/files (e.g. "去增强吧", "去干活", "去改代码", "go implement it"), you MUST emit a CALL_TOOL: line to inspect or modify the target files rather than returning NO_TOOL_NEEDED
-- The caller's local environment executes the tool; do NOT run any cloud Python/bash sandbox or /mnt/data yourself, and never refuse local paths
+- For an explicit request to change files, select the next necessary declared tool. Inspect the target first if needed. Never treat a proposed change, a read, or a failed call as a successful edit.
+- Respect the user's scope and caller permissions. Do not repeat completed work or retry denied operations. If essential information is missing, return NO_TOOL_NEEDED in auto mode.
+- Tools run on the caller. Use only the OS, paths and shell identified by the caller. Do not use a cloud sandbox.
 - Output ONLY the CALL_TOOL: ... line(s) or NO_TOOL_NEEDED without extra explanation`
 	if toolChoiceRequiresCall(choice) {
 		selection, _ := json.Marshal(choice)
@@ -149,4 +152,37 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 		out = append(out, detectedToolCall{ID: callID(name, string(b), i), Type: toolType(name, tools), Name: name, Arguments: b})
 	}
 	return out, true
+}
+
+// resolveToolDecision is shared by streaming and JSON responses. Only the
+// model selects tools. The optional planner receives the same validation as
+// the initial decision, and cannot recursively trigger another request.
+func resolveToolDecision(text string, native []detectedToolCall, res chathub.Result, tools []map[string]any, choice any, turn fileEditTurn, ledger agentLedger, plan func() (chathub.Result, error)) ([]detectedToolCall, chathub.Result, bool) {
+	if len(tools) == 0 || normalizedToolChoiceMode(choice) == "none" {
+		return nil, res, false
+	}
+	calls, rejected := validateDetectedToolCalls(native, tools, choice)
+	if len(calls) == 0 {
+		raw := fencedToolCalls(text, tools, choice)
+		if len(raw) == 0 {
+			raw, _ = parseModelToolDecision(text, tools, choice)
+		}
+		var invalid []rejectedToolCall
+		calls, invalid = validateDetectedToolCalls(raw, tools, choice)
+		rejected = append(rejected, invalid...)
+	}
+	if len(calls) > 0 {
+		return calls, res, false
+	}
+	if turn.shouldReplan(text, len(rejected), choice) {
+		if retry, err := plan(); err == nil {
+			raw, _ := parseModelToolDecision(retry.Text, tools, choice)
+			calls, _ = validateDetectedToolCalls(raw, tools, choice)
+			calls = filterCompletedCalls(calls, ledger)
+			if len(calls) > 0 {
+				return calls, retry, false
+			}
+		}
+	}
+	return nil, res, toolChoiceRequiresCall(choice) || len(rejected) > 0
 }

@@ -87,6 +87,9 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 			if e, ok := calls[m.ToolCallID]; ok {
 				e.Result = compactToolResult(contentToString(m.Content), 4000)
 				e.Failed = !strings.HasPrefix(e.Result, "Success. Updated the following files:") && failureSignal.MatchString(e.Result)
+				if direct, shell := fileTool(e.Name); direct || shell {
+					e.Failed = e.Failed || editFailure.MatchString(e.Result)
+				}
 				calls[m.ToolCallID] = e
 			}
 		}
@@ -258,25 +261,15 @@ func completionEvidenceAllows(answer string, l agentLedger) bool {
 	if len(l.Pending) > 0 {
 		return false
 	}
-	if len(l.Completed) == 0 && len(l.Pending) == 0 {
-		return !unsupportedSuccess.MatchString(answer)
+	if !unsupportedSuccess.MatchString(answer) {
+		return true
 	}
-	low := strings.ToLower(answer)
-	failureKeywords := []string{"cannot confirm", "not confirmed", "unable to confirm", "no tool result", "no matching tool results were returned", "no external action has been verified"}
-	hasFailure := false
-	for _, h := range failureKeywords {
-		if strings.Contains(low, h) {
-			hasFailure = true
-			break
+	for _, e := range l.Completed {
+		if !e.Failed {
+			return true
 		}
 	}
-	if len(l.Completed) > 0 {
-		return !hasFailure
-	}
-	if unsupportedSuccess.MatchString(answer) {
-		return false
-	}
-	return true
+	return false
 }
 func completedCallIDs(l agentLedger) []string {
 	o := make([]string, 0, len(l.Completed))

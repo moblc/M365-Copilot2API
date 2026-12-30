@@ -38,9 +38,17 @@ func walkNative(v any, allowed map[string]bool, out *[]detectedToolCall) {
 	case map[string]any:
 		name := ""
 		for _, k := range []string{"name", "toolName", "pluginName", "functionName", "id"} {
-			if s, ok := x[k].(string); ok && allowed[s] {
-				name = s
-				break
+			if s, ok := x[k].(string); ok {
+				if allowed[s] {
+					name = s
+					break
+				}
+				if k == "name" || k == "toolName" || k == "functionName" {
+					if resolved, ok := resolveDeclaredToolName(s, allowed); ok {
+						name = resolved
+						break
+					}
+				}
 			}
 		}
 		if name != "" {

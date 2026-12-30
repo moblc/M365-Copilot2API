@@ -2393,7 +2393,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	}
 	reqScenario, reqLicense := effectiveScenarioAndLicense(body.Model, tone, cfg.Scenario, cfg.LicenseType)
 	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: reqLicense, Scenario: reqScenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory, DisableCodeInterpreter: len(body.Tools) > 0}
-	if planningMode == "native" {
+	if planningMode == "native" && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 		req.Tools = body.Tools
 		req.ToolChoice = body.ToolChoice
 	}
@@ -2489,11 +2489,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizeLegacyTools(&body)
-	if strings.EqualFold(tone, "magic") && len(body.Tools) > 0 && !strings.EqualFold(fmt.Sprint(body.ToolChoice), "none") {
-		if _, explicitlyMapped := configuredModelTone(body.Model, currentSettings().ModelMappings); !explicitlyMapped {
-			tone = "Gpt_61_Sol_Reasoning"
-		}
-	}
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
 	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
@@ -2502,9 +2497,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Rebuild a protocol-neutral evidence ledger from actual tool calls/results.
-	// Round limits apply only to the current user turn; full history still informs evidence.
-	ledger := buildAgentLedger(body.Messages)
-	activeLedger := buildAgentLedger(activeMessages(body.Messages))
+	// A previous user turn cannot confirm a new request, even for the same file.
+	active := activeMessages(body.Messages)
+	activeLedger := buildAgentLedger(active)
 	if err := activeLedger.CanContinue(maxToolRounds()); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
@@ -2741,7 +2736,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	planningMode := s.settings.get().ToolPlanningMode
 	var mcpServerURL string
-	if planningMode == "native" && len(toolMaps) > 0 {
+	if planningMode == "native" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
@@ -2749,13 +2744,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		mcpServerURL = fmt.Sprintf("%s://%s/v1/mcp/sse", scheme, r.Host)
 		log.Printf("[mcp] tools=%d mcp_gateway=%s", len(toolMaps), mcpServerURL)
 	}
-	validateCalls := func(stage string, calls []detectedToolCall) ([]detectedToolCall, int) {
-		valid, rejected := validateDetectedToolCalls(calls, toolMaps, body.ToolChoice)
-		for _, call := range rejected {
-			log.Printf("[tool-validation] id=%s stage=%s rejected_name=%q reason=%q", requestID, stage, call.Name, call.Reason)
-		}
-		return valid, len(rejected)
-	}
+	fileTurn := inspectFileEdit(active, activeLedger, toolMaps, body.ToolChoice)
 	toolCfg := s.settings.get()
 	toolCfg.Scenario, toolCfg.LicenseType = effectiveScenarioAndLicense(body.Model, tone, toolCfg.Scenario, toolCfg.LicenseType)
 
@@ -2764,6 +2753,39 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
 	localeInfo := parseLocaleFromHeaders(r)
 	fullAnswerPrompt := buildAnswerRequest(prompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, disableMemory).Text
+	// One follow-up at most. Use the current account after any failover,
+	// and keep the planning conversation separate from the user's session.
+	resolveCalls := func(text string, native []detectedToolCall, res chathub.Result) ([]detectedToolCall, chathub.Result, bool) {
+		calls, result, invalid := resolveToolDecision(text, native, res, toolMaps, body.ToolChoice, fileTurn, activeLedger, func() (chathub.Result, error) {
+			contextPrompt := prompt + "\n" + activeLedger.RouterContext()
+			if sp := strings.TrimSpace(acc.SystemPrompt); sp != "" {
+				contextPrompt = "[Account instructions]\n" + sp + "\n\n" + contextPrompt
+			}
+			routePrompt := modelToolRouterPrompt(contextPrompt, toolMaps, body.ToolChoice)
+			current := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
+			log.Printf("[tool-validation] id=%s stage=planning-retry edit=%t", requestID, fileTurn.requested)
+			plan, err := s.chatWithAccount(ctx, acc.ID, current, chathub.Request{
+				Text: routePrompt, Tone: tone, Attachments: body.Attachments,
+				LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario,
+				DisableMemory: true, DisableCodeInterpreter: true, DisableWebSearch: acc.WebSearchDisabled,
+			})
+			if plan.ConversationID != "" && plan.ConversationID != res.ConversationID {
+				s.dropTransientConversationForAccount(acc.ID, plan.ConversationID)
+			}
+			if err != nil {
+				log.Printf("[tool-validation] id=%s planning retry failed", requestID)
+			}
+			return plan, err
+		})
+		if len(calls) == 0 {
+			return nil, result, invalid
+		}
+		calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
+		if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
+			calls = calls[:1]
+		}
+		return calls, result, invalid
+	}
 	// The stream is opened by the actual response path below. Do not emit a
 	// tool preamble here: a request may contain tools in its schema while still
 	// being an ordinary text question.
@@ -2855,7 +2877,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
 			return sw.data(mustJSON(chunk))
 		}
-		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, func(ev chathub.StreamEvent) error {
+		// Don't stream a speculative success message while a file edit is
+		// awaiting evidence or the model can still return a tool call.
+		holdAnswer := fileTurn.needsVerification() || (len(toolMaps) > 0 && toolChoiceRequiresCall(body.ToolChoice))
+		onEvent := func(ev chathub.StreamEvent) error {
 			if ev.Kind == "reasoning" {
 				return emitReasoning(reasoningFilter.Push(ev.Text))
 			}
@@ -2867,7 +2892,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 			text.WriteString(ev.Text)
-			if len(toolMaps) > 0 && toolChoiceRequiresCall(body.ToolChoice) {
+			if holdAnswer {
 				return nil
 			}
 			// Hold back only a fence that is a real tool call; an ordinary code
@@ -2883,7 +2908,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			pending.Reset()
 			pending.WriteString(held)
 			return nil
-		})
+		}
+		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
 		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && !explicitAccount && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
 			abortSessionLease()
 			tried := map[string]bool{acc.ID: true}
@@ -2902,29 +2928,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				attempted = append(attempted, next.ID)
 				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, func(ev chathub.StreamEvent) error {
-					if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
-						streamedTools = append(streamedTools, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
-						return nil
-					}
-					if ev.Kind != "text" || ev.Text == "" {
-						return nil
-					}
-					text.WriteString(ev.Text)
-					if len(toolMaps) > 0 && toolChoiceRequiresCall(body.ToolChoice) {
-						return nil
-					}
-					hold := func(fence string) bool {
-						return isToolProtocolText(fence, toolMaps, body.ToolChoice)
-					}
-					emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
-					if err := emitText(emitted); err != nil {
-						return err
-					}
-					pending.Reset()
-					pending.WriteString(held)
-					return nil
-				})
+				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
 				cancel2()
 				if err2 == nil {
 					s.accountPool.MarkSuccess(next.ID)
@@ -2964,29 +2968,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				failoverReq := replayAnswerRequest(answerReq, fullAnswerPrompt, fullAttachments)
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
-				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, func(ev chathub.StreamEvent) error {
-					if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
-						streamedTools = append(streamedTools, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
-						return nil
-					}
-					if ev.Kind != "text" || ev.Text == "" {
-						return nil
-					}
-					text.WriteString(ev.Text)
-					if len(toolMaps) > 0 && toolChoiceRequiresCall(body.ToolChoice) {
-						return nil
-					}
-					hold := func(fence string) bool {
-						return isToolProtocolText(fence, toolMaps, body.ToolChoice)
-					}
-					emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
-					if err := emitText(emitted); err != nil {
-						return err
-					}
-					pending.Reset()
-					pending.WriteString(held)
-					return nil
-				})
+				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
 					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
@@ -3059,47 +3041,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if len(res.Text) > len(fullCandidateText) {
 			fullCandidateText = res.Text
 		}
-		rawCalls := streamedTools
-		if len(rawCalls) == 0 {
-			rawCalls = fencedToolCalls(fullCandidateText, toolMaps, body.ToolChoice)
-		}
-		if len(rawCalls) == 0 {
-			if parsedCalls, ok := parseModelToolDecision(fullCandidateText, toolMaps, body.ToolChoice); ok && len(parsedCalls) > 0 {
-				rawCalls = parsedCalls
-			}
-		}
-		calls, rejected := validateCalls("stream", rawCalls)
-		toolResult := chathub.Result{Text: fullCandidateText}
-		if len(calls) == 0 && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" &&
-			(rejected > 0 || toolChoiceRequiresCall(body.ToolChoice) || isToolRefusal(fullCandidateText) || isSandboxHallucination(fullCandidateText)) {
-			// A native ChatHub event can contain a fabricated or empty tool name, or
-			// the web-chat persona may mistakenly deny local/external access. Ask the
-			// model to remap the intent to one of the tools the client declared.
-			repairPrompt := modelToolRouterPrompt(prompt+"\n"+activeLedger.RouterContext(), toolMaps, body.ToolChoice) +
-				"\nREPAIR RULE: The previous response did not produce a valid caller tool call. Select a tool from the declared list that satisfies tool_choice. These tools execute on the caller, not in the cloud sandbox. Return a CALL_TOOL: line, not a statement about tool availability."
-			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: repairPrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
-			if repairRes.ConversationID != "" && repairRes.ConversationID != res.ConversationID {
-				s.dropTransientConversationForAccount(acc.ID, repairRes.ConversationID)
-			}
-			if repairErr == nil {
-				repaired, parsed := parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
-				if parsed {
-					calls, _ = validateCalls("stream-repair", repaired)
-					if len(calls) > 0 {
-						toolResult = repairRes
-					}
-				}
-			}
-			if len(calls) == 0 && (toolChoiceRequiresCall(body.ToolChoice) || rejected > 0) {
-				log.Printf("[tool-validation] id=%s stage=stream-repair failed", requestID)
-				if !sw.isCommitted() {
-					writeOpenAIError(w, http.StatusBadGateway, "invalid_tool_call", "model did not select a valid tool after constrained retry")
-					return
-				}
-				_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "model did not select a valid tool after constrained retry", "code": "invalid_tool_call"}})+"\n\n")
-				_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+		calls, toolResult, invalid := resolveCalls(fullCandidateText, streamedTools, res)
+		if invalid {
+			log.Printf("[tool-validation] id=%s stage=stream-repair failed", requestID)
+			if !sw.isCommitted() {
+				writeOpenAIError(w, http.StatusBadGateway, "invalid_tool_call", "model did not select a valid tool after constrained retry")
 				return
 			}
+			_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "model did not select a valid tool after constrained retry", "code": "invalid_tool_call"}})+"\n\n")
+			_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+			return
 		}
 		if len(calls) > 0 {
 			if flushedReasoning := reasoningFilter.Flush(); flushedReasoning != "" {
@@ -3112,10 +3063,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 				return n
 			}())
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
-			}
+			// The stream already forwarded reasoning deltas from the first response.
+			toolResult.Reasoning = ""
 			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult)
 			if ephemeralTurn {
 				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
@@ -3131,7 +3080,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if err := emitText(pending.String()); err != nil {
+		finalText := pending.String()
+		if holdAnswer {
+			finalText = fileTurn.checkedAnswer(fullCandidateText)
+		}
+		if err := emitText(finalText); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
 			return
 		}
@@ -3391,7 +3344,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
-		if IsEmptyCompletion(err) && tone != "magic" {
+		if IsEmptyCompletion(err) && !strings.EqualFold(tone, "magic") {
 			log.Printf("[tone-fallback] tone=%q returned empty, retrying with magic", tone)
 			magicReq := answerReq
 			magicReq.Tone = "magic"
@@ -3524,120 +3477,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		sessionCommitted = true
 	}
-	if len(toolMaps) > 0 && isToolRefusal(res.Text) {
-		log.Printf("[tool-eject] model refused tools, retrying with correction")
-		correction := "Your previous response incorrectly denied that caller tools are available. They are real, active, and callable on the caller's Windows machine. Call the appropriate tool now. Do not explain tool availability.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
-		if err2 == nil && !isToolRefusal(res2.Text) {
-			if res.ConversationID != "" && res.ConversationID != res2.ConversationID {
-				abortSessionLease()
-				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
-			}
-			res = res2
-		} else if res2.ConversationID != "" {
-			s.dropTransientConversationForAccount(acc.ID, res2.ConversationID)
-		}
-	}
-	if len(toolMaps) > 0 && isSandboxHallucination(res.Text) {
-		log.Printf("[sandbox-eject] model used code interpreter/sandbox, retrying with explicit tool instruction")
-		correction := "CRITICAL: You must NOT use any built-in code interpreter, Python sandbox, or cloud execution environment. The caller has provided a bash tool that runs Windows PowerShell 5.1 on their local machine — use it to execute any commands or code. Do NOT say you cannot run code. Do NOT say you only have a Linux container. Do NOT say you have no Windows execution channel. You DO have a bash tool that runs on Windows. Call the bash tool NOW with the appropriate PowerShell command.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
-		if err2 == nil && !isSandboxHallucination(res2.Text) {
-			if res.ConversationID != "" && res.ConversationID != res2.ConversationID {
-				abortSessionLease()
-				s.dropTransientConversationForAccount(acc.ID, res.ConversationID)
-			}
-			res = res2
-		} else if res2.ConversationID != "" {
-			s.dropTransientConversationForAccount(acc.ID, res2.ConversationID)
-		}
-	}
-	invalidDetectedTool := false
-	rawNonStreamCalls := fencedToolCalls(res.Text, toolMaps, body.ToolChoice)
-	if len(rawNonStreamCalls) == 0 {
-		if parsedCalls, ok := parseModelToolDecision(res.Text, toolMaps, body.ToolChoice); ok && len(parsedCalls) > 0 {
-			rawNonStreamCalls = parsedCalls
-		}
-	}
-	if len(rawNonStreamCalls) > 0 {
-		calls, rejected := validateCalls("fenced", rawNonStreamCalls)
-		invalidDetectedTool = rejected > 0
-		if len(calls) > 0 {
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
-			}
-			commitNonStream(res, oaiMsg{
-				Role:             "assistant",
-				Content:          "",
-				ToolCalls:        detectedCallsToOAIMap(calls),
-				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
-			})
-			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
-			return
-		}
-	}
-	if rawCalls := nativeToolCalls(res.Events, body.Tools); len(rawCalls) > 0 {
-		calls, rejected := validateCalls("native", rawCalls)
-		invalidDetectedTool = invalidDetectedTool || rejected > 0
-		if len(calls) > 0 {
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
-			}
-			commitNonStream(res, oaiMsg{
-				Role:             "assistant",
-				Content:          "",
-				ToolCalls:        detectedCallsToOAIMap(calls),
-				ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
-			})
-			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
-			return
-		}
-	}
-	// Repair a structured event that failed the declared-name/schema boundary,
-	// and honor an explicit tool_choice=required that the model answered with
-	// prose instead of a call. A plain text answer with tool_choice=auto is a
-	// legitimate "no tool" decision and never triggers a second model call.
-	if (invalidDetectedTool || toolChoiceRequiresCall(body.ToolChoice)) && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
-		routePrompt := modelToolRouterPrompt(prompt+"\n"+activeLedger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
-		if routeRes.ConversationID != "" && routeRes.ConversationID != res.ConversationID {
-			s.dropTransientConversationForAccount(acc.ID, routeRes.ConversationID)
-		}
-		if routeErr == nil {
-			calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
-			if !parsed {
-				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableMemory: true, DisableCodeInterpreter: true})
-				if repairRes.ConversationID != "" && repairRes.ConversationID != res.ConversationID {
-					s.dropTransientConversationForAccount(acc.ID, repairRes.ConversationID)
-				}
-				if repairErr == nil {
-					calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
-				}
-			}
-			calls, _ = validateCalls("native-recovery", calls)
-			if parsed && len(calls) > 0 {
-				scope := fmt.Sprintf("%d:%v:native-recovery", len(body.Messages), completedCallIDs(activeLedger))
-				for i := range calls {
-					calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
-				}
-				calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-				commitNonStream(res, oaiMsg{
-					Role:             "assistant",
-					Content:          "",
-					ToolCalls:        detectedCallsToOAIMap(calls),
-					ReasoningContent: sanitizePublicReasoningText(res.Reasoning),
-				})
-				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, routeRes)
-				return
-			}
-		}
-		if toolChoiceRequiresCall(body.ToolChoice) {
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "model did not select a required tool after constrained retry")
-			return
-		}
-	}
 	if isContentPolicyBlock(res.Text) {
 		log.Printf("[content-policy] M365 blocked the request, returning 503")
 		writeOpenAIError(w, http.StatusServiceUnavailable, "upstream_content_blocked", "M365 content policy blocked this request; try again or switch account")
@@ -3648,7 +3487,19 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			s.accountPool.MarkImageLimited(acc.ID)
 		}
 	}
-	if len(toolMaps) > 0 && !completionEvidenceAllows(res.Text, ledger) {
+	calls, toolResult, invalid := resolveCalls(res.Text, nativeToolCalls(res.Events, body.Tools), res)
+	if invalid {
+		writeOpenAIError(w, http.StatusBadGateway, "invalid_tool_call", "model did not select a valid tool after constrained retry")
+		return
+	}
+	if len(calls) > 0 {
+		commitNonStream(res, oaiMsg{Role: "assistant", Content: "", ToolCalls: detectedCallsToOAIMap(calls), ReasoningContent: sanitizePublicReasoningText(res.Reasoning)})
+		_ = writeToolResponse(w, id, model, false, body.shouldSendStreamUsage(), calls, toolResult)
+		return
+	}
+	if fileTurn.needsVerification() {
+		res.Text = fileTurn.checkedAnswer(res.Text)
+	} else if len(toolMaps) > 0 && !completionEvidenceAllows(res.Text, activeLedger) {
 		res.Text = "I cannot confirm completion because no matching tool results were returned. No external action has been verified."
 	}
 	res.Text, _ = chathub.StripCitationMarkers(res.Text, res.References)
