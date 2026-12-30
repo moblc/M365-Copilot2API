@@ -123,6 +123,13 @@ func deriveToolTemplate(name, desc string, rawParams json.RawMessage) string {
 	_, hasOldCamel := props["oldString"]
 	_, hasNewCamel := props["newString"]
 	useHeaderBody := bodyParam != "" && !(hasOldCamel && hasNewCamel) && !(hasOldStr && hasNewStr) && !(hasOldShort && hasNewShort)
+	// Names that double as Markdown languages need a structured payload;
+	// ordinary snippets with these info strings are not executable requests.
+	switch strings.ToLower(name) {
+	case "bash", "sh", "shell", "powershell", "pwsh", "cmd", "python", "node", "javascript", "js", "typescript", "ts", "tsx", "jsx",
+		"zsh", "fish", "ps1", "console", "terminal", "bat", "batch", "shellscript":
+		useHeaderBody = false
+	}
 	if useHeaderBody {
 		for k, v := range props {
 			if k == bodyParam {
@@ -231,6 +238,7 @@ Use the caller-provided conversation history, workspace paths, environment conte
 2. Whenever the request asks to create, build, make, or modify a file, webpage, game, or script, to inspect files / run a command, or to search, fetch, query, verify, or operate any external/MCP/live resource covered by <tools>, place the invocation inside a fenced block whose info-string is the exact tool name from <tools> below (or a fenced tool_call JSON block), rather than answering from guesswork, asking the user to do it manually, or emitting a plain code sample.
 3. The fenced block must carry the complete file body or the complete command/arguments — a block that only describes the code, or a statement that returns a placeholder string, performs nothing.
 4. Prefer the caller's file tools for changes. If a command is necessary, use syntax supported by the declared executor. Respect read-only tasks, permission denials and requests for examples only.
+Ordinary Markdown language fences (such as bash, powershell, python, javascript) are examples for display, not tool invocations. For an actual shell tool with such a name, use a structured JSON tool_call envelope. If the declared exec tool runs JavaScript in a V8 isolate, its input must be JavaScript, e.g. text(await tools.exec_command({cmd:"<command>"})); never send raw shell commands as JS. After sufficient successful results, finish with a single concise answer. Do not invoke commands merely to display usage examples, and do not repeat identical source that failed with a syntax error.
 5. Format the block either as shown in the <tools> template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema, preceded by at most one short sentence, then stop immediately so the client can execute the tool and return [tool result].
 
 <tools>

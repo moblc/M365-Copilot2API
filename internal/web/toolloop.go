@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"m365-copilot2api/internal/chathub"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -277,6 +278,10 @@ func validateDetectedToolCalls(calls []detectedToolCall, tools []map[string]any,
 			rejected = append(rejected, rejectedToolCall{Name: call.Name, Reason: err.Error()})
 			continue
 		}
+		if codexRawShellInput(fn, args) {
+			rejected = append(rejected, rejectedToolCall{Name: call.Name, Reason: "JavaScript executor requires JS, not raw shell commands"})
+			continue
+		}
 		if call.ID == "" {
 			call.ID = callID(call.Name, string(call.Arguments), len(valid))
 		}
@@ -286,6 +291,17 @@ func validateDetectedToolCalls(calls []detectedToolCall, tools []map[string]any,
 		valid = append(valid, call)
 	}
 	return valid, rejected
+}
+
+// Catch unambiguously shell-style source sent to Codex's JS executor, even
+// when supplied in an explicit native/JSON call. Do not rewrite or execute
+// it automatically; the model must select valid JS for an actual tool call.
+var rawShellStart = regexp.MustCompile(`(?i)^\s*(?:cd|javac|java|ls|dir|git|go|npm|npx|python3?|pip3?|curl|wget|mkdir|touch|cat|Get-[a-z]+|Set-[a-z]+)[ \t]+\S`)
+
+func codexRawShellInput(fn, args map[string]any) bool {
+	desc, _ := fn["description"].(string)
+	input, _ := args["input"].(string)
+	return strings.Contains(desc, "V8 isolate") && strings.Contains(desc, "tools.exec_command") && rawShellStart.MatchString(input)
 }
 
 func toolChoiceRequiresCall(choice any) bool {

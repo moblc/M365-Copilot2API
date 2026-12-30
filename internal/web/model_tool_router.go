@@ -16,6 +16,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Only use tools from the available list above
 - Resolve references to the current project from the supplied history, workspace and environment context. For questions about project implementation, use an available read/search/list tool before answering; do not ask for a project name or path already supplied. Do not invent a workspace path or claim access without tool results.
 - Validate all arguments against the tool's schema
+- A command example in a final answer is not a tool call. For tools that run JavaScript in a V8 isolate, pass JavaScript calling the declared nested tool (for example text(await tools.exec_command({cmd:"..."}))), never unwrapped shell commands.
 - Do not invent tools that are not in the list
 - For an explicit request to change files, select the next necessary declared tool. Inspect the target first if needed. Never treat a proposed change, a read, or a failed call as a successful edit.
 - Respect the user's scope and caller permissions. Do not repeat completed work or retry denied operations. If essential information is missing, return NO_TOOL_NEEDED in auto mode.
@@ -48,6 +49,19 @@ User request and evidence:
 func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {
 	text = strings.TrimSpace(text)
 	allowed := allowedToolNames(tools)
+	if fenced := fencedToolCalls(text, tools, choice); len(fenced) > 0 {
+		valid, _ := validateDetectedToolCalls(fenced, tools, choice)
+		return valid, true
+	}
+	// Do not interpret CALL_TOOL or JSON examples inside display-language
+	// fences as a second, implicit execution protocol.
+	text = fencedToolCall.ReplaceAllStringFunc(text, func(block string) string {
+		m := fencedToolCall.FindStringSubmatch(block)
+		if len(m) > 1 && languageFence[strings.ToLower(m[1])] {
+			return ""
+		}
+		return block
+	})
 	// Try the natural language format first: CALL_TOOL: name({...}) on any line.
 	var callToolOut []detectedToolCall
 	for _, rawLine := range strings.Split(text, "\n") {
@@ -90,10 +104,6 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 	}
 	if strings.Contains(strings.ToUpper(text), "NO_TOOL_NEEDED") {
 		return nil, true
-	}
-	if fenced := fencedToolCalls(text, tools, choice); len(fenced) > 0 {
-		valid, _ := validateDetectedToolCalls(fenced, tools, choice)
-		return valid, true
 	}
 	if calls, ok := extractToolCalls(text, tools, choice); ok {
 		valid, _ := validateDetectedToolCalls(calls, tools, choice)
@@ -181,10 +191,11 @@ func resolveToolDecision(text string, native []detectedToolCall, res chathub.Res
 	if turn.codexChecked {
 		calls = filterCompletedCalls(calls, ledger)
 	}
+	calls, failedRepeats := filterSyntaxFailedCalls(calls, ledger)
 	if len(calls) > 0 {
 		return calls, res, false
 	}
-	if turn.shouldReplan(text, len(rejected), choice) {
+	if turn.shouldReplan(text, len(rejected)+failedRepeats, choice) || (failedRepeats > 0 && !turn.denied && !isContentPolicyBlock(text)) {
 		if retry, err := plan(); err == nil {
 			raw, _ := parseModelToolDecision(retry.Text, tools, choice)
 			calls, _ = validateDetectedToolCalls(raw, tools, choice)
@@ -194,5 +205,5 @@ func resolveToolDecision(text string, native []detectedToolCall, res chathub.Res
 			}
 		}
 	}
-	return nil, res, toolChoiceRequiresCall(choice) || len(rejected) > 0
+	return nil, res, toolChoiceRequiresCall(choice) || len(rejected) > 0 || failedRepeats > 0
 }

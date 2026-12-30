@@ -9,89 +9,15 @@ import (
 
 var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_.:/-]+)\\s*\\n(.*?)\\n```")
 
-// declaredShell returns the shell-ish or code-execution tool name the client
-// actually declared (Bash/bash/sh/shell/powershell/cmd/exec/code...), or "" if none.
-func declaredShell(allowed map[string]bool) string {
-	candidates := []string{"bash", "Bash", "sh", "shell", "Shell", "powershell", "PowerShell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec", "Exec", "code", "Code", "terminal"}
-	for _, n := range candidates {
-		if allowed[n] {
-			return n
-		}
-	}
-	for declared := range allowed {
-		low := strings.ToLower(declared)
-		for _, n := range candidates {
-			if low == strings.ToLower(n) {
-				return declared
-			}
-		}
-	}
-	return ""
-}
-
-var shellLikeInfoStrings = map[string]bool{
+// Language fences are display code, not an execution protocol. Even when
+// the caller declares a tool called Bash, a raw bash example is ambiguous;
+// use an explicit JSON invocation or a non-language tool-name fence instead.
+var languageFence = map[string]bool{
 	"bash": true, "sh": true, "shell": true, "powershell": true, "pwsh": true,
-	"cmd": true, "exec": true, "exec_command": true, "run_command": true,
-	"code": true, "python": true, "node": true, "javascript": true, "js": true,
+	"cmd": true, "python": true, "node": true, "javascript": true, "js": true,
 	"typescript": true, "ts": true, "tsx": true, "jsx": true,
-}
-
-// isShellLikeInfoString reports whether a fenced-block info string names an
-// executor or a runtime language that could act as a command body. Language tags
-// (python/typescript/...) are only routed to the executor tool when the caller
-// declared one, so they are treated as shell-like here and gated by name later.
-func isShellLikeInfoString(lowName string) bool {
-	return shellLikeInfoStrings[lowName]
-}
-
-// isDeclaredExecutorName reports whether a fence info string is the caller's
-// declared executor name itself (bash, code, exec, powershell, ...), as opposed
-// to a language tag that merely resembles one. Case variants match; a language
-// tag such as "typescript" or "python" never matches.
-func isDeclaredExecutorName(name string, allowed map[string]bool) bool {
-	if declaredShell(allowed) == "" {
-		return false
-	}
-	if allowed[name] && declaredShell(map[string]bool{name: true}) != "" {
-		return true
-	}
-	for declared := range allowed {
-		if strings.EqualFold(declared, name) && declaredShell(map[string]bool{declared: true}) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// looksLikeCommandBody reports whether a fenced block body is a real command
-// (writes a file, runs a program, resolves a path) rather than a stub such as
-// `return 'Create a basic Snake game implementation in the workspace';`.
-func looksLikeCommandBody(body string) bool {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return false
-	}
-	if len(body) < 8 {
-		return false
-	}
-	// A JSON object is always a candidate tool envelope.
-	if strings.HasPrefix(body, "{") {
-		return true
-	}
-	commandMarkers := []string{
-		"cat >", "cat >>", "echo ", "printf ", "mkdir", "touch ",
-		"cd ", "ls ", "pwd", "node ", "python", "npm ", "pip ",
-		"curl", "wget", "git ", "tee ", "set -", "export ", "install ",
-		"writefile", "fs.write", "write_file", "save(", "open(",
-		">", "|", "&&",
-	}
-	for _, marker := range commandMarkers {
-		if strings.Contains(body, marker) {
-			return true
-		}
-	}
-	// Multi-line code is usually a real body; single-line code rarely is.
-	return strings.Contains(body, "\n")
+	"zsh": true, "fish": true, "ps1": true, "console": true, "terminal": true,
+	"bat": true, "batch": true, "shellscript": true,
 }
 
 // resolveDeclaredToolName maps a model-emitted fence info-string (such as
@@ -239,15 +165,7 @@ func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed 
 	if rawName == "" {
 		return detectedToolCall{}, false
 	}
-	shell := declaredShell(allowed)
 	resolved, ok := resolveDeclaredToolName(rawName, allowed)
-	if !ok {
-		low := strings.ToLower(rawName)
-		if (low == "bash" || low == "sh" || low == "shell" || low == "powershell" || low == "cmd" || low == "exec" || low == "code") && shell != "" {
-			resolved = shell
-			ok = true
-		}
-	}
 	if !ok || !toolChoiceAllows(choice, resolved) {
 		return detectedToolCall{}, false
 	}
@@ -546,7 +464,6 @@ func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string
 
 func fencedToolCalls(text string, tools []map[string]any, choice any) []detectedToolCall {
 	allowed := allowedToolNames(tools)
-	shell := declaredShell(allowed)
 	var out []detectedToolCall
 	fences := scanTopLevelFences(text)
 	if len(fences) == 0 {
@@ -568,62 +485,13 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			}
 			continue
 		}
-		// 2) Auto-convert bash/shell/exec/code blocks to the declared shell/code tool.
-		if isShellLikeInfoString(lowName) {
-			// A language-tagged block (```typescript, ```python, ```javascript, ...)
-			// is an ordinary code sample, not a tool call: the model often answers a
-			// build request with a stub such as `return 'Create a basic Snake game'`.
-			// Converting those runs a no-op command and the harness reports a file
-			// that was never created, so only a block that the model wrote as the
-			// tool name (exact or unambiguous executor alias), or one carrying a real
-			// command body, is converted.
-			namedExecutor := allowed[name]
-			if !namedExecutor {
-				namedExecutor = isDeclaredExecutorName(name, allowed)
-			}
-			if !namedExecutor && !looksLikeCommandBody(args) {
+		// 2) Language-tagged blocks are examples unless they contain a
+		// structured argument object for a declared tool (or its known alias).
+		// Never translate PowerShell/Bash/JS samples into a different executor.
+		if languageFence[lowName] {
+			if _, ok := v.(map[string]any); !ok {
 				continue
 			}
-			converted := name
-			if namedExecutor {
-				converted, _ = resolveDeclaredToolName(name, allowed)
-			} else {
-				if shell == "" {
-					continue
-				}
-				converted = shell
-			}
-			if !toolChoiceAllows(choice, converted) {
-				continue
-			}
-			if obj, ok := v.(map[string]any); ok {
-				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {
-					out = append(out, call)
-					continue
-				}
-				for _, k := range []string{"command", "cmd", "input", "code", "script"} {
-					if cmd, ok := obj[k].(string); ok && strings.TrimSpace(cmd) != "" {
-						cmdBytes, typ := buildShellToolArgs(converted, tools, cmd, obj)
-						out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: typ, Name: converted, Arguments: cmdBytes})
-						break
-					}
-				}
-				continue
-			}
-			if v == nil && args != "" {
-				if hb, ok := parseHeaderBodyToolArgs(converted, tools, args); ok {
-					if fn := toolFunction(converted, tools); fn != nil {
-						normalizeToolArgsForSchema(hb, fn)
-					}
-					b, _ := json.Marshal(hb)
-					out = append(out, detectedToolCall{ID: callID(converted, string(b), len(out)), Type: toolType(converted, tools), Name: converted, Arguments: b})
-					continue
-				}
-				cmdBytes, typ := buildShellToolArgs(converted, tools, args, nil)
-				out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: typ, Name: converted, Arguments: cmdBytes})
-				continue
-			}
-			continue
 		}
 		// 3) Tool-named fenced block (exact, case-insensitive, or synonymous match).
 		resolvedName, isAllowed := resolveDeclaredToolName(name, allowed)
@@ -668,35 +536,6 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 		}
 		b, _ := json.Marshal(v)
 		out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
-	}
-	// Also check for plain JSON objects with a "command" field (not in fenced blocks)
-	if len(out) == 0 && shell != "" {
-		for i := 0; i < len(text); i++ {
-			if text[i] != '{' {
-				continue
-			}
-			end := strings.Index(text[i:], "\n")
-			if end < 0 {
-				end = len(text) - i
-			}
-			line := text[i : i+end]
-			braceEnd := strings.LastIndex(line, "}")
-			if braceEnd < 0 {
-				continue
-			}
-			if !strings.Contains(line[:braceEnd+1], `"command"`) {
-				continue
-			}
-			var obj map[string]any
-			if json.Unmarshal([]byte(line[:braceEnd+1]), &obj) != nil {
-				continue
-			}
-			if cmd, ok := obj["command"].(string); ok && cmd != "" {
-				cmdBytes, typ := buildShellToolArgs(shell, tools, cmd, obj)
-				out = append(out, detectedToolCall{ID: callID(shell, string(cmdBytes), len(out)), Type: typ, Name: shell, Arguments: cmdBytes})
-				break
-			}
-		}
 	}
 	return out
 }

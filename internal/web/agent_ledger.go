@@ -198,6 +198,34 @@ func filterCompletedCalls(calls []detectedToolCall, l agentLedger) []detectedToo
 	}
 	return out
 }
+
+// Replaying identical source that already failed to parse cannot repair it.
+// Leave other failures (e.g. transient I/O, changing test state) retryable.
+func filterSyntaxFailedCalls(calls []detectedToolCall, l agentLedger) ([]detectedToolCall, int) {
+	out := calls[:0]
+	blocked := 0
+	for _, c := range calls {
+		repeated := false
+		for _, e := range l.Completed {
+			// Distinguish failure to parse the executor's own JS from a
+			// successful executor reporting a compiler/parser error in a
+			// project file. The latter may be fixed and tested again.
+			result := strings.ToLower(strings.ReplaceAll(e.Result, "\r\n", "\n"))
+			if e.Failed && strings.HasPrefix(result, "script failed\n") &&
+				strings.Contains(result, "\nscript error:\nsyntaxerror:") &&
+				e.Name == c.Name && canonicalToolArguments(e.Arguments) == canonicalToolArguments(string(c.Arguments)) {
+				repeated = true
+				break
+			}
+		}
+		if repeated {
+			blocked++
+		} else {
+			out = append(out, c)
+		}
+	}
+	return out, blocked
+}
 func recordMetering(l *agentLedger, meterError string, hasAccess bool, remaining map[string]int) {
 	if l == nil {
 		return

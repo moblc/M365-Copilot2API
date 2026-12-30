@@ -30,7 +30,10 @@ func TestFencedBashNotConvertedWhenUndeclared(t *testing.T) {
 
 func TestFencedBashConvertedWhenDeclared(t *testing.T) {
 	tools := []map[string]any{{"type": "function", "function": map[string]any{"name": "bash"}}}
-	calls := fencedToolCalls("```bash\nls -la\n```", tools, "auto")
+	if calls := fencedToolCalls("```bash\nls -la\n```", tools, "auto"); len(calls) != 0 {
+		t.Fatalf("plain bash example must remain text, got %+v", calls)
+	}
+	calls := fencedToolCalls("```bash\n{\"command\":\"ls -la\"}\n```", tools, "auto")
 	if len(calls) != 1 || calls[0].Name != "bash" {
 		t.Fatalf("declared bash should convert, got %+v", calls)
 	}
@@ -189,11 +192,11 @@ func TestFencedLanguageStubIsNotAToolCall(t *testing.T) {
 	if calls := fencedToolCalls(stub, tools, "auto"); len(calls) != 0 {
 		t.Fatalf("language stub must not become a tool call, got %+v", calls)
 	}
-	// A real command body in the same language tag still converts.
+	// Even a real executable snippet in a language tag is a display example.
 	real := "```typescript\nimport fs from 'node:fs'\nfs.writeFileSync('index.html', '<html>hi</html>')\n```"
 	calls := fencedToolCalls(real, tools, "auto")
-	if len(calls) != 1 || calls[0].Name != "code" {
-		t.Fatalf("real command body should convert to the declared executor, got %+v", calls)
+	if len(calls) != 0 {
+		t.Fatalf("language example must not become a tool call, got %+v", calls)
 	}
 }
 
