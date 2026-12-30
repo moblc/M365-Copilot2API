@@ -478,6 +478,28 @@ curl http://127.0.0.1:4141/v1/messages \
 | `/v1/sessions` | GET / POST | 查询会话绑定 / 按 `session_id` 查询或创建 |
 | `/v1/sessions/{id}` | DELETE | 解除会话绑定 |
 
+### 通过公开 GET 接口添加授权账号
+
+这两个请求都无需网关管理员登录或 API Key。调用者仍须在微软页面完成账号登录和授权。成功后，网关将该账号加入或更新到共享账号池。若服务对公网开放，任何能访问接口并完成微软授权的人都可添加账号。
+
+1. 调用 `GET /api/auth/start`，返回 `{"url":"…","state":"…"}`。在浏览器打开返回的 `url`，完成微软登录。
+2. 将地址栏中包含 `code`、`state` 的完整回调网址作为 `url` 参数提交给 `GET /api/auth/callback`。对整个网址进行一次 URL 编码，不要先解码内部的 `code`。两次请求需在 10 分钟内到达同一网关进程，每个授权结果仅可提交一次。
+
+macOS（zsh）示例，先设置自己的网关地址并开始授权。
+
+```zsh
+base_url=https://your-gateway.example
+curl -sS "$base_url/api/auth/start"
+```
+
+登录完成后，复制微软页面地址栏中的完整回调网址，再运行下方命令。命令通过标准输入读取剪贴板中的网址，避免把授权码写进命令历史。请勿在反向代理访问日志中记录授权接口的查询参数。
+
+```zsh
+pbpaste | tr -d '\r\n' | curl -sS -G --data-urlencode 'url@-' "$base_url/api/auth/callback"
+```
+
+成功时返回 HTTP 200，响应形如 `{"status":"authenticated","account":{"id":"…","email":"…","displayName":"…","status":"online","oid":"…","tid":"…"}}`。失败时读取 `error.type` 和 `error.message`。无效或过期的授权返回 400，已使用的授权返回 409。响应不含令牌。已有的 `GET /api/auth/status?state=…` 仍可凭 state 查询本次授权状态，请妥善保管 state。
+
 ### 管理 API（`/api/*`，需管理员登录态）
 
 | 端点 | 说明 |
@@ -489,7 +511,7 @@ curl http://127.0.0.1:4141/v1/messages \
 | `/api/admin/settings` | 运行时设置查看与修改 |
 | `/api/admin/proxy-pool` | 代理池管理 |
 | `/api/accounts` · `/refresh` · `/delete` | 账号管理 |
-| `/api/auth/start` · `status` · `callback` | PKCE 授权流程 |
+| `/api/auth/launch` | 在网关主机打开授权浏览器 |
 | `/api/conversations` · `/api/m365/conversations` | 本地 / 云端对话列表、删除、清理、白名单 |
 | `/api/stats` · `/stats/reset` | 缓存命中统计 |
 | `/api/usage` · `/usage/logs` | 用量统计仪表盘与明细 |

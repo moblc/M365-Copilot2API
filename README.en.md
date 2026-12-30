@@ -395,6 +395,15 @@ Cloud conversations are treated as "cache entries": **a session hit = refresh th
 | `/v1/sessions` | GET / POST | Query session bindings / query or create by `session_id` |
 | `/v1/sessions/{id}` | DELETE | Unbind a session |
 
+### Public GET endpoints for Microsoft account authorization
+
+No gateway admin session or API key is required. Anyone who can reach these endpoints and complete Microsoft authorization can add or update an account in the shared pool.
+
+1. `GET /api/auth/start` returns `{"url":"…","state":"…"}`. Open the supplied URL and sign in with Microsoft.
+2. Send `GET /api/auth/callback?url=<encoded callback URL>`. URL-encode the full redirect URL once, preserving the original encoding of its `code`. Use the same server process within ten minutes. The result is single-use.
+
+HTTP 200 returns `{"status":"authenticated","account":{"id":"…","email":"…","displayName":"…","status":"online","oid":"…","tid":"…"}}`. Failures include `error.type` and `error.message` (400 for invalid or expired state, 409 for replay). Access and refresh tokens stay on the server. Keep callback URLs and states private and exclude query strings from proxy logs. The existing `GET /api/auth/status?state=…` also accepts the state to check the result.
+
 ### Admin API (`/api/*`, requires an admin login session)
 
 | Endpoint | Description |
@@ -406,7 +415,7 @@ Cloud conversations are treated as "cache entries": **a session hit = refresh th
 | `/api/admin/settings` | View and modify runtime settings |
 | `/api/admin/proxy-pool` | Proxy pool management |
 | `/api/accounts` · `/refresh` · `/delete` | Account management |
-| `/api/auth/start` · `status` · `callback` | PKCE authorization flow |
+| `/api/auth/launch` | Launch a browser on the gateway host |
 | `/api/conversations` · `/api/m365/conversations` | Local / cloud conversation list, delete, cleanup, whitelist |
 | `/api/stats` · `/stats/reset` | Cache-hit statistics |
 | `/api/usage` · `/usage/logs` | Usage-statistics dashboard and details |

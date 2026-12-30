@@ -1233,7 +1233,17 @@ func (s *Server) bindProxy(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, map[string]any{"ok": true, "id": body.ID, "boundProxy": acc.BoundProxy})
 }
 
-func (s *Server) startPKCE(w http.ResponseWriter, _ *http.Request) {
+const (
+	pkceLifetime  = 10 * time.Minute
+	maxPKCEStates = 4096
+)
+
+func (s *Server) startPKCE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
 	v, err := auth.Verifier()
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", "pkce failure")
@@ -1247,22 +1257,30 @@ func (s *Server) startPKCE(w http.ResponseWriter, _ *http.Request) {
 	state := hex.EncodeToString(b)
 	redirectURI := auth.RedirectURI()
 	s.mu.Lock()
-	s.pkce[state] = pendingPKCE{Verifier: v, Created: time.Now(), Status: "pending", RedirectURI: redirectURI}
+	now := time.Now()
+	for key, entry := range s.pkce {
+		if now.Sub(entry.Created) >= pkceLifetime {
+			delete(s.pkce, key)
+		}
+	}
+	if len(s.pkce) >= maxPKCEStates {
+		s.mu.Unlock()
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "too many authorization requests, try again later")
+		return
+	}
+	s.pkce[state] = pendingPKCE{Verifier: v, Created: now, Status: "pending", RedirectURI: redirectURI}
 	s.mu.Unlock()
-	jsonOut(w, map[string]string{
-		"status": "pkce_ready",
-		"state":  state,
-		"url": auth.AuthorizationURL(
-			auth.AuthorizeEndpoint(),
-			auth.ClientID(),
-			redirectURI,
-			state,
-			auth.Challenge(v),
-			auth.Scope(),
-		),
-		"redirectUri": redirectURI,
-		"note":        "If redirect is nativeclient, paste the final URL/code into /api/auth/callback after login.",
-	})
+	response := map[string]string{
+		"state": state,
+		"url":   auth.AuthorizationURL(auth.AuthorizeEndpoint(), auth.ClientID(), redirectURI, state, auth.Challenge(v), auth.Scope()),
+	}
+	// Preserve the extended response used by older POST clients.
+	if r.Method == http.MethodPost {
+		response["status"] = "pkce_ready"
+		response["redirectUri"] = redirectURI
+		response["note"] = "If redirect is nativeclient, paste the final URL/code into /api/auth/callback after login."
+	}
+	jsonOut(w, response)
 }
 
 func (s *Server) launchPKCE(w http.ResponseWriter, r *http.Request) {
@@ -1277,7 +1295,7 @@ func (s *Server) launchPKCE(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	p, ok := s.pkce[state]
-	if ok && time.Since(p.Created) > 10*time.Minute {
+	if ok && time.Since(p.Created) >= pkceLifetime {
 		delete(s.pkce, state)
 		ok = false
 	}
@@ -1287,6 +1305,10 @@ func (s *Server) launchPKCE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.Status != "pending" {
+		writeOpenAIError(w, http.StatusConflict, "invalid_request_error", "authorization result already consumed")
+		return
+	}
 	if err := launchPrivateBrowser(auth.AuthorizationURL(
 		auth.AuthorizeEndpoint(),
 		auth.ClientID(),
@@ -1309,7 +1331,7 @@ func (s *Server) pkceStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	p, ok := s.pkce[state]
-	if ok && time.Since(p.Created) > 10*time.Minute {
+	if ok && time.Since(p.Created) >= pkceLifetime {
 		delete(s.pkce, state)
 		ok = false
 	}
@@ -1329,37 +1351,20 @@ func (s *Server) pkceStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
-	oauthError := r.URL.Query().Get("error")
-	// also accept pasted full callback URL (with or without https:// scheme)
-	if code == "" && oauthError == "" {
-		rawURL := r.URL.Query().Get("url")
-		if rawURL == "" && strings.Contains(r.URL.RawQuery, "code=") {
-			if idx := strings.Index(r.URL.RawQuery, "code="); idx >= 0 {
-				rawURL = "https://login.microsoftonline.com/common/oauth2/nativeclient?" + r.URL.RawQuery[idx:]
-			}
-		}
-		if rawURL != "" {
-			if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-				rawURL = "https://" + rawURL
-			}
-			if parsed, err := http.NewRequest(http.MethodGet, rawURL, nil); err == nil {
-				code = parsed.URL.Query().Get("code")
-				oauthError = parsed.URL.Query().Get("error")
-				if state == "" {
-					state = parsed.URL.Query().Get("state")
-				}
-			}
-		}
-	}
-	if state == "" || (code == "" && oauthError == "") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "missing state or authorization result")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
+	result, err := parsePKCECallback(r.URL.RawQuery)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	state := result.state
 	s.mu.Lock()
 	p, ok := s.pkce[state]
-	if !ok || time.Since(p.Created) > 10*time.Minute {
+	if !ok || time.Since(p.Created) >= pkceLifetime {
 		if ok {
 			delete(s.pkce, state)
 		}
@@ -1372,42 +1377,48 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusConflict, "invalid_request_error", "authorization result already consumed")
 		return
 	}
-	p.Status = "processing"
-	s.pkce[state] = p
-	s.mu.Unlock()
-	if oauthError != "" {
-		log.Printf("oauth_error stage=callback error=%q", oauthError)
-		s.mu.Lock()
-		p.Status = "error"
-		p.Error = oauthError
-		s.pkce[state] = p
-		s.mu.Unlock()
-		writeOpenAIError(w, http.StatusBadRequest, "auth_error", "Microsoft authorization failed: "+oauthError)
-		return
-	}
 	redirectURI := p.RedirectURI
 	if redirectURI == "" {
 		redirectURI = auth.RedirectURI()
 	}
-	tok, err := auth.ExchangeCode(code, p.Verifier, redirectURI)
-	if err != nil {
-		logOAuthError("code_exchange", err)
+	if !result.matchesRedirect(redirectURI) {
+		s.mu.Unlock()
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "callback URL does not match redirect_uri")
+		return
+	}
+	verifier := p.Verifier
+	p.Verifier = ""
+	p.Status = "processing"
+	s.pkce[state] = p
+	s.mu.Unlock()
+	fail := func(status int, kind, message string) {
 		s.mu.Lock()
 		p.Status = "error"
-		p.Error = err.Error()
+		p.Error = message
 		s.pkce[state] = p
 		s.mu.Unlock()
-		writeOpenAIError(w, http.StatusBadRequest, "auth_error", err.Error())
+		writeOpenAIError(w, status, kind, message)
+	}
+	if result.oauthError != "" {
+		fail(http.StatusBadRequest, "auth_error", "Microsoft authorization failed: "+publicOAuthCode(result.oauthError))
+		return
+	}
+	tok, err := auth.ExchangeCode(result.code, verifier, redirectURI)
+	if err != nil {
+		logOAuthError("code_exchange", err)
+		var oauthErr *auth.OAuthError
+		if errors.As(err, &oauthErr) {
+			safe := *oauthErr
+			safe.Code = publicOAuthCode(safe.Code)
+			fail(http.StatusBadRequest, "auth_error", safe.Error())
+		} else {
+			fail(http.StatusBadGateway, "auth_error", "Microsoft token exchange failed, start a new authorization")
+		}
 		return
 	}
 	acc, err := s.tokens.Upsert(tok)
 	if err != nil {
-		s.mu.Lock()
-		p.Status = "error"
-		p.Error = err.Error()
-		s.pkce[state] = p
-		s.mu.Unlock()
-		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		fail(http.StatusInternalServerError, "internal_error", "failed to save authorized account")
 		return
 	}
 	s.mu.Lock()
@@ -1421,14 +1432,14 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	s.InitM365CloudClient()
 	// Browser loopback callbacks should finish in a friendly page instead of
 	// displaying a raw JSON response. Keep JSON for the manual/API flow.
-	if strings.HasPrefix(redirectURI, "http://127.0.0.1:") || strings.HasPrefix(redirectURI, "http://localhost:") {
+	if result.pasted == nil && (strings.HasPrefix(redirectURI, "http://127.0.0.1:") || strings.HasPrefix(redirectURI, "http://localhost:")) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, `<!doctype html><meta charset="utf-8"><title>M365 Copilot2API 授权完成</title><style>body{font:16px system-ui;text-align:center;padding:15vh 20px;color:#242424}main{max-width:520px;margin:auto}h1{font-size:26px}</style><main><h1>授权完成</h1><p>账号已经自动加入账号池，可以关闭此页面。</p><script>if(window.opener){window.opener.postMessage({type:"m365-auth-complete"},window.location.origin);setTimeout(()=>window.close(),300)}</script></main>`)
 		return
 	}
 	jsonOut(w, map[string]any{
 		"status":  "authenticated",
-		"account": map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID},
+		"account": p.Account,
 	})
 }
 

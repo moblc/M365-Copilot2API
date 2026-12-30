@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"m365-copilot2api/internal/auth"
+	"m365-copilot2api/internal/outbound"
 )
 
 func TestStartPKCEUsesBrowserClientDefaults(t *testing.T) {
@@ -104,69 +106,177 @@ func TestCallbackPKCEConsumesMicrosoftErrorOnce(t *testing.T) {
 	}
 }
 
-func TestCallbackPKCEAcceptsPastedURLAndReturnsSafeCompletionPage(t *testing.T) {
-	const code = "sensitive-authorization-code"
-	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
+type pkceTestTransport func(*http.Request) (*http.Response, error)
+
+func (f pkceTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Exercise the real token exchange without binding a local port or contacting Microsoft.
+func mockPKCETokenEndpoint(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	const endpoint = "https://token.example.test/token"
+	t.Setenv("M365_TOKEN_ENDPOINT", endpoint)
+	// Settings tests may have enabled a rotating pool. Pin the mock to one
+	// direct client so each exchange stays in memory regardless of test order.
+	if pool := outbound.CurrentPool(); pool != nil {
+		var proxies []string
+		for _, item := range pool.List() {
+			proxies = append(proxies, item["url"].(string))
+		}
+		if err := outbound.Configure(""); err != nil {
 			t.Fatal(err)
 		}
-		if r.Form.Get("code") != code || r.Form.Get("code_verifier") != "verifier" {
-			t.Fatalf("unexpected exchange form: %v", r.Form)
+		t.Cleanup(func() {
+			if err := outbound.ConfigurePool(proxies); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	client := outbound.HTTPClient()
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	client.Transport = pkceTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.String() != endpoint {
+			t.Fatal("unexpected outbound request")
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"access_token":"header.payload.signature","refresh_token":"sensitive-refresh-token","expires_in":3600}`)
-	}))
-	defer tokenServer.Close()
-	t.Setenv("M365_TOKEN_ENDPOINT", tokenServer.URL)
+		defer r.Body.Close()
+		w := httptest.NewRecorder()
+		handler(w, r)
+		return w.Result(), nil
+	})
+}
+
+func TestPublicPKCERoutes(t *testing.T) {
+	t.Setenv("M365_BROWSER_REDIRECT_URI", auth.DefaultRedirectURI)
 	store, err := auth.OpenStore(t.TempDir() + "/accounts.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	redirectURI := "http://127.0.0.1:4141/api/auth/callback"
-	s := &Server{tokens: store, pkce: map[string]pendingPKCE{
-		"state": {Verifier: "verifier", Created: time.Now(), Status: "pending", RedirectURI: redirectURI},
-	}}
-	callbackURL := redirectURI + "?code=" + code + "&state=state"
-	rr := httptest.NewRecorder()
-	s.callbackPKCE(rr, httptest.NewRequest(http.MethodGet, "/api/auth/callback?url="+url.QueryEscape(callbackURL), nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	s := &Server{tokens: store, adminPassword: "test-admin", pkce: map[string]pendingPKCE{}}
+	h := s.Routes()
+	get := func(target string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != status {
+			t.Fatalf("status %d, want %d", w.Code, status)
+		}
+		if strings.HasPrefix(target, "/api/auth/") && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("authorization response is cacheable")
+		}
+		return w
 	}
-	body := rr.Body.String()
-	for _, secret := range []string{code, "sensitive-refresh-token", callbackURL} {
-		if strings.Contains(body, secret) {
-			t.Fatalf("completion page exposed sensitive value %q", secret)
+	get("/api/accounts", http.StatusUnauthorized)
+	get("/api/auth/launch", http.StatusUnauthorized)
+	get("/v1/models", http.StatusUnauthorized)
+	start := get("/api/auth/start", http.StatusOK)
+	var info map[string]string
+	if json.Unmarshal(start.Body.Bytes(), &info) != nil || len(info) != 2 || info["state"] == "" || info["url"] == "" {
+		t.Fatal("public start must return exactly url and state")
+	}
+	u, err := url.Parse(info["url"])
+	if err != nil || u.Query().Get("state") != info["state"] || u.Query().Get("code_challenge_method") != "S256" {
+		t.Fatal("missing authorization state or PKCE")
+	}
+	state := info["state"]
+	const code = "sensitive+authorization/code=="
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"oid":"test-id","tid":"test-tenant","upn":"test@example.test","name":"Test User"}`))
+	token := "header." + claims + ".signature"
+	calls := 0
+	mockPKCETokenEndpoint(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.ParseForm() != nil || r.Form.Get("code") != code || r.Form.Get("redirect_uri") != auth.DefaultRedirectURI ||
+			r.Form.Get("code_verifier") == "" || auth.Challenge(r.Form.Get("code_verifier")) != u.Query().Get("code_challenge") {
+			t.Fatal("PKCE token exchange did not match start")
+		}
+		jsonOut(w, map[string]any{"access_token": token, "expires_in": 3600})
+	})
+	raw := auth.DefaultRedirectURI + "?code=" + url.QueryEscape(code) + "&state=" + state + "&session_state=extra"
+	wrap := func(v string) string { return "/api/auth/callback?url=" + url.QueryEscape(v) }
+	for _, target := range []string{
+		wrap(strings.Replace(raw, "login.microsoftonline.com", "other.example.test", 1)),
+		wrap(strings.Replace(raw, "nativeclient", "other", 1)),
+		wrap(raw + "&state=extra"), wrap(raw + "&code=extra"), wrap(raw + "&error=access_denied"),
+		wrap(raw) + "&state=other", wrap(raw) + "&url=extra", wrap("invalid"), "/api/auth/callback?url=",
+	} {
+		bad := get(target, http.StatusBadRequest)
+		if !strings.Contains(bad.Body.String(), `"message"`) || strings.Contains(bad.Body.String(), "sensitive") {
+			t.Fatal("missing or unsafe error")
 		}
 	}
-	if !strings.Contains(body, "window.close()") {
-		t.Fatal("completion page does not attempt to close the popup")
+	if calls != 0 || s.pkce[state].Status != "pending" {
+		t.Fatal("invalid URL consumed the authorization")
 	}
+	success := get(wrap(raw), http.StatusOK)
+	var result struct {
+		Status  string
+		Account map[string]string
+	}
+	if json.Unmarshal(success.Body.Bytes(), &result) != nil || result.Status != "authenticated" ||
+		result.Account["id"] != "test-id" || result.Account["email"] != "test@example.test" ||
+		result.Account["displayName"] != "Test User" || result.Account["tid"] != "test-tenant" {
+		t.Fatal("missing public account summary")
+	}
+	for _, secret := range []string{"sensitive", "access_token", "refresh_token", "id_token", token, state, "code_verifier"} {
+		if strings.Contains(success.Body.String(), secret) {
+			t.Fatal("callback leaked sensitive data")
+		}
+	}
+	get(wrap(raw), http.StatusConflict)
+	if calls != 1 || len(store.List()) != 1 || s.pkce[state].Verifier != "" {
+		t.Fatal("account not stored exactly once or verifier retained")
+	}
+}
 
-	// Also verify schemeless pasted URLs (e.g. "login.microsoftonline.com/common/oauth2/nativeclient?code=...&state=...")
-	s.pkce["state2"] = pendingPKCE{Verifier: "verifier", Created: time.Now(), Status: "pending", RedirectURI: auth.DefaultRedirectURI}
-	rr2 := httptest.NewRecorder()
-	s.callbackPKCE(rr2, httptest.NewRequest(http.MethodGet, "/api/auth/callback?login.microsoftonline.com/common/oauth2/nativeclient?code="+code+"&state=state2", nil))
-	if rr2.Code != http.StatusOK {
-		t.Fatalf("schemeless callback status = %d, body = %s", rr2.Code, rr2.Body.String())
+func TestCallbackPKCEAcceptsPastedURLAndReturnsSafeCompletionPage(t *testing.T) {
+	const code = "sensitive-authorization-code"
+	mockPKCETokenEndpoint(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.ParseForm() != nil || r.Form.Get("code") != code || r.Form.Get("code_verifier") != "verifier" {
+			t.Fatal("unexpected exchange form")
+		}
+		_, _ = io.WriteString(w, `{"access_token":"header.payload.signature","expires_in":3600}`)
+	})
+	store, err := auth.OpenStore(t.TempDir() + "/accounts.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const loopback = "http://127.0.0.1:4141/api/auth/callback"
+	for _, tc := range []struct{ uri, query, contentType string }{
+		{loopback, "code=" + code + "&state=state", "text/html"},
+		{loopback, "url=" + url.QueryEscape(loopback+"?code="+code+"&state=state"), "application/json"},
+		{auth.DefaultRedirectURI, "login.microsoftonline.com/common/oauth2/nativeclient?code=" + code + "&state=state", "application/json"},
+		{auth.DefaultRedirectURI, "url=" + auth.DefaultRedirectURI + "?code=" + code + "&state=state", "application/json"},
+	} {
+		s := &Server{tokens: store, pkce: map[string]pendingPKCE{
+			"state": {Verifier: "verifier", Created: time.Now(), Status: "pending", RedirectURI: tc.uri},
+		}}
+		rr := httptest.NewRecorder()
+		s.callbackPKCE(rr, httptest.NewRequest(http.MethodGet, "/api/auth/callback?"+tc.query, nil))
+		if rr.Code != http.StatusOK || !strings.HasPrefix(rr.Header().Get("Content-Type"), tc.contentType) {
+			t.Fatalf("unexpected response for %s, status %d", tc.contentType, rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), code) || strings.Contains(rr.Body.String(), "header.payload.signature") {
+			t.Fatal("callback exposed credentials")
+		}
+		if tc.contentType == "text/html" && !strings.Contains(rr.Body.String(), "window.close()") {
+			t.Fatal("completion page does not attempt to close the popup")
+		}
 	}
 }
 
 func TestCallbackPKCEFailureDoesNotExposeAuthorizationCode(t *testing.T) {
 	const code = "sensitive-failed-code"
-	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	mockPKCETokenEndpoint(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"AADSTS70000: invalid grant"}`)
-	}))
-	defer tokenServer.Close()
-	t.Setenv("M365_TOKEN_ENDPOINT", tokenServer.URL)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"AADSTS70000: invalid grant, sensitive-failed-code"}`)
+	})
 	s := &Server{pkce: map[string]pendingPKCE{
 		"state": {Verifier: "verifier", Created: time.Now(), Status: "pending", RedirectURI: auth.DefaultRedirectURI},
 	}}
 	rr := httptest.NewRecorder()
 	s.callbackPKCE(rr, httptest.NewRequest(http.MethodGet, "/api/auth/callback?state=state&code="+code, nil))
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid_grant") || !strings.Contains(rr.Body.String(), "AADSTS70000") {
+		t.Fatal("missing token failure reason")
 	}
 	if strings.Contains(rr.Body.String(), code) || strings.Contains(s.pkce["state"].Error, code) {
 		t.Fatal("failed exchange exposed authorization code")
